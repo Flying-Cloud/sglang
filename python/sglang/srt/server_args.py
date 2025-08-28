@@ -281,6 +281,11 @@ class ServerArgs:
     # Deprecated arguments
     enable_ep_moe: bool = False
     enable_deepep_moe: bool = False
+    
+    # Long Decode
+    enable_long_decode: bool = False
+    long_decode_vkv_tokens_num: int = 10240
+    long_decode_vkv_interval: int = 1
 
     def __post_init__(self):
         # Check deprecated arguments
@@ -1947,6 +1952,27 @@ class ServerArgs:
             action="store_true",
             help="(Deprecated) Enabling DeepEP MoE implementation for EP MoE.",
         )
+        
+        parser.add_argument(
+            "--enable-long-decode",
+            action="store_true",
+            help="Enable long decode.",
+        )
+        parser.add_argument(
+            "--long-decode-vkv-tokens-num",
+            type=int,
+            default=ServerArgs.long_decode_vkv_tokens_num,
+            help="Number of vkv tokens for long decode virtual prefetch.",
+        )
+        
+        parser.add_argument(
+            "--long-decode-vkv-interval",
+            type=int,
+            default=ServerArgs.long_decode_vkv_interval,
+            help="Layer Interval of vkv prefetch for long decode.",
+        )
+        
+        
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace):

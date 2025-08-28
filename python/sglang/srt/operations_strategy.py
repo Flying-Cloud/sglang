@@ -152,6 +152,8 @@ def _compute_moe_qwen3_layer_operations_strategy_tbo(
         forward_mode == ForwardMode.DECODE or forward_mode == ForwardMode.TARGET_VERIFY
     ):
         return _compute_moe_qwen3_decode(layer)
+    elif forward_mode == ForwardMode.LONG_DECODE:
+        return _compute_moe_qwen3_long_decode(layer)
     else:
         raise NotImplementedError(f"Unsupported {forward_mode=}")
 
@@ -189,23 +191,64 @@ def _compute_moe_qwen3_decode(layer):
         deep_gemm_num_sms=None,
         tbo_delta_stages=2,
         operations=[
-            layer.op_comm_prepare_attn,
-            layer.self_attn.op_prepare,
+            layer.op_comm_prepare_attn, # FusedAddRMSNormKernel + TP AllGather
+            layer.self_attn.op_prepare, # qkvProj,norm,ropes-> 对应FP8Quant + FP8GEMM
             operations.YieldOperation(),
-            layer.self_attn.op_core,
-            layer.op_comm_prepare_mlp,
-            layer.mlp.op_gate,
-            layer.mlp.op_select_experts,
+            layer.self_attn.op_core,   # BatchPrefillWrapper + FP8-O-Proj
+            layer.op_comm_prepare_mlp,  # tp=1, 执行层归一化；else: TP AllGather + dp_gather + layernorm.forward_with_allreduce_fusion 将AllReduce和层归一化融合执行，减少通信开销+ tensor_model_parallel_all_reduce在张量并行组内对隐藏状态求和
+            layer.mlp.op_gate,          # gate_proj,nvjet_tst_64x8_64x16_2x4_v_bz_TNT算子
+            layer.mlp.op_select_experts,# Topk Softmax+ 一堆elementwise
             operations.YieldOperation(),
-            layer.mlp.op_dispatch_a,
+            layer.mlp.op_dispatch_a,   # FP8 量化 + 异步Dispatch启动
             operations.YieldOperation(),
-            layer.mlp.op_dispatch_b,
-            layer.mlp.op_experts,
-            layer.mlp.op_combine_a,
+            layer.mlp.op_dispatch_b,   # 等待异步Dispatch完成并返回output
+            layer.mlp.op_experts,      # W13+Silu + W2: 两个FP8算子
+            layer.mlp.op_combine_a,    # 启动combine
             operations.YieldOperation(),
-            layer.mlp.op_combine_b,
-            layer.mlp.op_output,
-            layer.op_comm_postprocess_layer,
+            layer.mlp.op_combine_b,    # 等待异步操作完成
+            layer.mlp.op_output,       # 获得输出
+            layer.op_comm_postprocess_layer, # 从 MOE 的 SCATTERED 模式转换为下一层注意力需要的 TP_ATTN_FULL 模式
             operations.YieldOperation(),
         ],
     )
+
+def _compute_moe_qwen3_long_decode(layer):
+    return OperationsStrategy(
+        deep_gemm_num_sms=None,
+        tbo_delta_stages=2,
+        operations=[
+            layer.op_comm_prepare_attn_with_prefetch, # FusedAddRMSNormKernel + TP AllGather
+            layer.self_attn.op_prepare, # qkvProj,norm,ropes-> 对应FP8Quant + FP8GEMM
+            operations.YieldOperation(),
+            #layer.self_attn.op_core,   # BatchPrefillWrapper + FP8-O-Proj
+            layer.self_attn.op_core,    
+            layer.op_comm_prepare_mlp,  # tp=1, 执行层归一化；else: TP AllGather + dp_gather + layernorm.forward_with_allreduce_fusion 将AllReduce和层归一化融合执行，减少通信开销+ tensor_model_parallel_all_reduce在张量并行组内对隐藏状态求和
+            layer.mlp.op_gate,          # gate_proj,nvjet_tst_64x8_64x16_2x4_v_bz_TNT算子
+            layer.mlp.op_select_experts,# Topk Softmax+ 一堆elementwise
+            operations.YieldOperation(),
+            layer.mlp.op_dispatch_a,   # FP8 量化 + 异步Dispatch启动
+            operations.YieldOperation(),
+            layer.mlp.op_dispatch_b,   # 等待异步Dispatch完成并返回output
+            layer.mlp.op_experts,      # W13+Silu + W2: 两个FP8算子
+            layer.mlp.op_combine_a,    # 启动combine
+            operations.YieldOperation(),
+            layer.mlp.op_combine_b,    # 等待异步操作完成
+            layer.mlp.op_output,       # 获得输出
+            layer.op_comm_postprocess_layer, # 从 MOE 的 SCATTERED 模式转换为下一层注意力需要的 TP_ATTN_FULL 模式
+            operations.YieldOperation(),
+        ],
+    )
+# SCATTERED: DP_ATTN, EP_MOE 
+# TP_ATTN_FULL: TP_ATTN
+# FULL: 所有GPU都有完整数据
+'''
+Layer Input:    TP_ATTN_FULL  (为注意力准备)
+    ↓
+Attention:      TP_ATTN_FULL  (注意力计算)
+    ↓  
+MLP Prepare:    TP_ATTN_FULL → SCATTERED (为专家并行准备)
+    ↓
+MOE Compute:    SCATTERED     (专家并行计算)
+    ↓
+Layer Output:   SCATTERED → TP_ATTN_FULL (为下一层准备)
+'''

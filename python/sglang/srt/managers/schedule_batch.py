@@ -113,6 +113,9 @@ GLOBAL_SERVER_ARGS_KEYS = [
     "enable_multimodal",
     "enable_symm_mem",
     "quantization",
+    "enable_long_decode",
+    "long_decode_vkv_tokens_num",
+    "long_decode_vkv_interval",
 ]
 
 # Put some global args for easy access

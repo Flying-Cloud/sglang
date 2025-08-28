@@ -37,6 +37,8 @@ import triton.language as tl
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.utils import get_bool_env_var, is_cuda, next_power_of_2
+import os 
+
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +186,9 @@ class MHATokenToKVPool(KVCache):
             start_layer,
             end_layer,
         )
+        self.numa_id = self._get_numa_for_device(torch.cuda.current_device())
+        self.original_affinity = os.sched_getaffinity(0)
+        
         self.head_num = head_num
         self.head_dim = head_dim
 
@@ -211,7 +216,22 @@ class MHATokenToKVPool(KVCache):
             f"KV Cache is allocated. #tokens: {size}, K size: {k_size / GB:.2f} GB, V size: {v_size / GB:.2f} GB"
         )
         self.mem_usage = (k_size + v_size) / GB
-
+        
+    def _get_numa_for_device(self,device_id):
+        if 0 <= device_id <= 3:
+            return 0
+        elif 4 <= device_id <= 7:
+            return 1
+        return 0  # 默认
+    def _get_cpus_for_numa(self,numa_id):
+        # specific for physical topology
+        if numa_id == 0:
+            return list(range(0, 48)) + list(range(96, 144))  # NUMA 0: 0-47,96-143
+        elif numa_id == 1:
+            return list(range(48, 96)) + list(range(144, 192))  # NUMA 1: 48-95,144-191
+        else:
+            raise ValueError(f"Unknown NUMA ID: {numa_id}")
+    
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
@@ -219,6 +239,7 @@ class MHATokenToKVPool(KVCache):
                 if self.enable_custom_mem_pool
                 else nullcontext()
             ):
+                os.sched_setaffinity(0, self._get_cpus_for_numa(self.numa_id))
                 # [size, head_num, head_dim] for each layer
                 # The padded slot 0 is used for writing dummy outputs from padded tokens.
                 self.k_buffer = [
@@ -237,6 +258,26 @@ class MHATokenToKVPool(KVCache):
                     )
                     for _ in range(self.layer_num)
                 ]
+                # KVCache on Host
+                from sglang.srt.managers.schedule_batch import global_server_args_dict
+                vkv_token_nums = global_server_args_dict["long_decode_vkv_tokens_num"] * global_server_args_dict["long_decode_vkv_interval"]
+                
+                self.kv_buffer_host = [
+                    torch.randn(
+                        (2, vkv_token_nums, self.head_num, self.head_dim),
+                        dtype=self.store_dtype,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+                # Virtual KVCache, store one layer for some virtual requests
+                self.kv_buffer_virtual = torch.zeros(
+                    (2, vkv_token_nums, self.head_num, self.head_dim),
+                    dtype=self.store_dtype,
+                    device=self.device,
+                )
+                os.sched_setaffinity(0, self.original_affinity)
 
         self.k_data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.k_buffer],
@@ -363,9 +404,27 @@ class MHATokenToKVPool(KVCache):
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
         return self._get_value_buffer(layer_id)
 
+    def _get_virtual_kv_buffer(self):
+        if self.store_dtype != self.dtype:
+            return self.kv_buffer_virtual.view(self.dtype)
+        return self.kv_buffer_virtual
+    
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
+    def get_virtual_kv_buffer(self):
+        return self._get_virtual_kv_buffer()
+
+    def _get_host_kv_buffer(self, layer_id: int):
+        if self.store_dtype != self.dtype:
+            return self.kv_buffer_host[layer_id - self.start_layer].view(self.dtype)
+        return self.kv_buffer_host[layer_id - self.start_layer]
+
+    def get_host_kv_buffer(self, layer_id: int):
+        if self.layer_transfer_counter is not None:
+            self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        return self._get_host_kv_buffer(layer_id)
+        
     def set_kv_buffer(
         self,
         layer: RadixAttention,

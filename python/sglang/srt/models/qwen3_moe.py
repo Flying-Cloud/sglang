@@ -19,7 +19,8 @@
 
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-
+import cuda.bindings.runtime as cuda_runtime
+import cuda.bindings.driver as cuda_driver
 import torch
 from torch import nn
 
@@ -297,6 +298,7 @@ class Qwen3MoeAttention(nn.Module):
         prefix: str = "",
         dual_chunk_attention_config: Optional[dict[str, Any]] = None,
         alt_stream: Optional[torch.cuda.Stream] = None,
+        prefetch_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -368,6 +370,8 @@ class Qwen3MoeAttention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.alt_stream = alt_stream
+        self.prefetch_stream = prefetch_stream
+        self.fetch_interval = global_server_args_dict["long_decode_vkv_interval"]
 
     def _apply_qk_norm(
         self, q: torch.Tensor, k: torch.Tensor
@@ -402,7 +406,7 @@ class Qwen3MoeAttention(nn.Module):
         state.hidden_states_after_attn = self.forward_core(
             state.pop("attn_intermediate_state")
         )
-
+        
     def forward_prepare(
         self,
         positions: torch.Tensor,
@@ -448,6 +452,7 @@ class Qwen3MoeDecoderLayer(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
+        prefetch_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -478,6 +483,7 @@ class Qwen3MoeDecoderLayer(nn.Module):
             prefix=add_prefix("self_attn", prefix),
             dual_chunk_attention_config=dual_chunk_attention_config,
             alt_stream=alt_stream,
+            prefetch_stream=prefetch_stream,
         )
 
         self.layer_id = layer_id
@@ -522,6 +528,33 @@ class Qwen3MoeDecoderLayer(nn.Module):
             input_layernorm=self.input_layernorm,
             post_attention_layernorm=self.post_attention_layernorm,
         )
+        # 根据tensor parallel rank分配不同的CPU缓存数据，避免多卡竞争同一内存区域
+        self.tp_rank = get_tensor_model_parallel_rank()
+        self.tp_size = get_tensor_model_parallel_world_size()
+        self.prefetch_event = torch.cuda.Event() if _is_cuda else None
+        self.thre_layer_id = (self.config.num_hidden_layers // self.self_attn.fetch_interval - 
+                 (1 if self.config.num_hidden_layers % self.self_attn.fetch_interval == 0 else 0)) * self.self_attn.fetch_interval
+        self.is_prefetch_start = self.layer_id % self.self_attn.fetch_interval == 0 and self.layer_id < self.thre_layer_id
+        self.is_prefetch_end   = (self.layer_id % self.self_attn.fetch_interval == 0) and self.layer_id <= self.thre_layer_id
+        
+        # 为每个rank分配独立的CPU内存区域，避免缓存行冲突
+        # 100MB数据按rank分散，每个rank有独立的内存空间
+        '''
+        cache_size_per_rank = 10240 // max(1, self.tp_size)  # 按GPU数量分割
+        cache_offset = self.tp_rank * cache_size_per_rank
+        
+    
+        self._cpu_cache = [torch.randn(
+            cache_size_per_rank, 5120, 
+            dtype=torch.float16, device='cpu', pin_memory=True
+        ) for _ in range(self.tp_size)]
+        
+        self._gpu_cache_buffers = [
+            torch.empty(cache_size_per_rank, 5120, dtype=torch.float16, device=f'cuda:{i}') for i in range(self.tp_size)
+        ]
+        '''
+    
+        
 
     def forward(
         self,
@@ -574,6 +607,61 @@ class Qwen3MoeDecoderLayer(nn.Module):
             )
         )
 
+    def op_comm_prepare_attn_with_prefetch(
+        self,
+        state,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor],
+        tbo_subbatch_index: Optional[int] = None,
+    ):
+        # 获取当前设备和批处理信息
+        # 获取当前CUDA流
+        current_stream = torch.cuda.current_stream()
+        if self.layer_id == 0:
+            self.self_attn.prefetch_stream.wait_stream(current_stream)
+        if self.is_prefetch_end:
+            current_stream.wait_stream(self.self_attn.prefetch_stream)
+        if self.is_prefetch_start:
+            # [page_size, head_num, head_dim]
+            v_slice = forward_batch.token_to_kv_pool.get_host_kv_buffer(self.layer_id)
+            gpu_buffer =forward_batch.token_to_kv_pool.get_virtual_kv_buffer()
+            # 获取源和目标内存地址
+            src_ptr = v_slice.data_ptr()
+            dst_ptr = gpu_buffer.data_ptr()
+            size_bytes = v_slice.numel() * v_slice.element_size()
+            self.self_attn.prefetch_stream.wait_stream(current_stream)
+            #if get_is_capture_mode():
+            #with torch.cuda.stream(self.self_attn.prefetch_stream):
+            stream_ptr = self.self_attn.prefetch_stream.cuda_stream
+            # 使用cudaMemcpyAsync进行异步内存拷贝
+            # 这个操作可以被CUDA Graph捕获
+            with torch.cuda.stream(self.self_attn.prefetch_stream):
+                src_driver_ptr = cuda_driver.CUdeviceptr(src_ptr)
+                dst_driver_ptr = cuda_driver.CUdeviceptr(dst_ptr)
+                cuda_driver.cuMemcpyAsync(dst_driver_ptr, src_driver_ptr, size_bytes, stream_ptr)
+                '''
+                cuda_runtime.cudaMemcpyAsync(
+                    dst_ptr,  # 目标地址（GPU）
+                    src_ptr,  # 源地址（CPU pinned memory）
+                    size_bytes,  # 拷贝大小
+                    cuda_runtime.cudaMemcpyKind.cudaMemcpyHostToDevice,  # 拷贝方向
+                    stream_ptr  # CUDA流
+                )
+                '''
+                #self.prefetch_event.record(self.self_attn.prefetch_stream)
+        state.hidden_states_after_comm_pre_attn, state.residual_after_input_ln = (
+            self.layer_communicator.prepare_attn(hidden_states, residual, forward_batch)
+        )
+        state.update(
+            dict(
+                forward_batch=forward_batch,
+                positions=positions,
+                tbo_subbatch_index=tbo_subbatch_index,
+            )
+        )
+
     def op_comm_prepare_mlp(self, state):
         state.hidden_states_mlp_input, state.residual_after_comm_pre_mlp = (
             self.layer_communicator.prepare_mlp(
@@ -611,6 +699,56 @@ class Qwen3MoeDecoderLayer(nn.Module):
         )
         return output
 
+    def op_vkv_cpu_prefetch(self, state):
+        """
+        从CPU内存中读取数据到GPU Memory上，用于测试Decode中读取CPU数据的延时占比。
+        该函数使用cudaMemcpyAsync进行异步内存拷贝，支持CUDA Graph捕获。
+        
+        多卡环境优化：
+        - 每个GPU rank使用独立的CPU内存区域，避免内存竞争
+        - 使用pinned memory提高传输效率
+        - 使用cudaMemcpyAsync支持CUDA Graph
+        
+        """
+        # 获取当前设备和批处理信息
+        forward_batch = state.forward_batch
+        # 一次prefetch 多层，减少流同步开销
+        thre_layer_id = (self.config.num_hidden_layers // self.self_attn.fetch_interval - 
+                 (1 if self.config.num_hidden_layers % self.self_attn.fetch_interval == 0 else 0)) * self.self_attn.fetch_interval
+        if self.layer_id % self.self_attn.fetch_interval != 0 or self.layer_id >= thre_layer_id:
+            return 
+
+        # [page_size, head_num, head_dim]
+        v_slice = state.forward_batch.token_to_kv_pool.get_host_kv_buffer(self.layer_id)
+        gpu_buffer =state.forward_batch.token_to_kv_pool.get_virtual_kv_buffer()
+        # 获取源和目标内存地址
+        src_ptr = v_slice.data_ptr()
+        dst_ptr = gpu_buffer.data_ptr()
+        size_bytes = v_slice.numel() * v_slice.element_size()
+        # 获取当前CUDA流
+        current_stream = torch.cuda.current_stream()
+        self.self_attn.prefetch_stream.wait_stream(current_stream)
+        #if get_is_capture_mode():
+        #with torch.cuda.stream(self.self_attn.prefetch_stream):
+        stream_ptr = self.self_attn.prefetch_stream.cuda_stream
+        # 使用cudaMemcpyAsync进行异步内存拷贝
+        # 这个操作可以被CUDA Graph捕获
+        #src_driver_ptr = cuda_driver.CUdeviceptr(src_ptr)
+        #dst_driver_ptr = cuda_driver.CUdeviceptr(dst_ptr)
+        #cuda_driver.cuMemcpyAsync(dst_driver_ptr, src_driver_ptr, size_bytes, stream_ptr)
+        
+        cuda_runtime.cudaMemcpyAsync(
+            dst_ptr,  # 目标地址（GPU）
+            src_ptr,  # 源地址（CPU pinned memory）
+            size_bytes,  # 拷贝大小
+            cuda_runtime.cudaMemcpyKind.cudaMemcpyHostToDevice,  # 拷贝方向
+            stream_ptr  # CUDA流
+        )
+            
+            
+
+
+
 
 class Qwen3MoeModel(Qwen2MoeModel):
     def __init__(
@@ -620,12 +758,14 @@ class Qwen3MoeModel(Qwen2MoeModel):
         prefix: str = "",
     ) -> None:
         alt_stream = torch.cuda.Stream() if _is_cuda else None
+        prefetch_stream = torch.cuda.Stream() if _is_cuda else None
         super().__init__(
             config=config,
             quant_config=quant_config,
             prefix=prefix,
             decoder_layer_type=Qwen3MoeDecoderLayer,
             alt_stream=alt_stream,
+            prefetch_stream = prefetch_stream,
         )
 
 

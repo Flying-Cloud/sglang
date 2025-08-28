@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import logging
 from dataclasses import replace
+from pickle import LIST
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
 import torch
@@ -800,20 +801,31 @@ def model_forward_maybe_tbo(
     operations_strategy = OperationsStrategy.init_new_tbo(
         layers, forward_batch.global_forward_mode
     )
+    #TODO wwx: use config to determine the operations strategy
+    if global_server_args_dict["enable_long_decode"]:
+        operations_strategy_b = OperationsStrategy.init_new_tbo(
+            layers, ForwardMode.LONG_DECODE
+        )
+    else:
+        operations_strategy_b = operations_strategy
+    operations_strategies = [operations_strategy_b, operations_strategy]
     if enable_tbo:
         return _model_forward_tbo(
             inputs=inputs,
-            operations_strategy=operations_strategy,
+            operations_strategy=operations_strategies,
             input_data_scatter_mode=input_data_scatter_mode,
             layer_input_scatter_mode=layer_input_scatter_mode,
         )
     else:
-        return _model_forward_non_tbo(inputs, operations_strategy)
+        if global_server_args_dict["enable_long_decode"]:
+            return _model_forward_non_tbo(inputs, operations_strategies[1])
+        else:
+            return _model_forward_non_tbo(inputs, operations_strategy)
 
 
 def _model_forward_tbo(
     inputs,
-    operations_strategy: OperationsStrategy,
+    operations_strategy: List[OperationsStrategy],
     input_data_scatter_mode: ScatterMode,
     layer_input_scatter_mode: ScatterMode,
 ):
@@ -823,20 +835,23 @@ def _model_forward_tbo(
         layer_input_scatter_mode=layer_input_scatter_mode,
     )
     del inputs
-
+    
+    assert operations_strategy[0].tbo_delta_stages == operations_strategy[1].tbo_delta_stages
+    assert operations_strategy[0].deep_gemm_num_sms == operations_strategy[1].deep_gemm_num_sms
+    
     context = (
         empty_context()
         if _is_hip
         else deep_gemm_wrapper.configure_deep_gemm_num_sms(
-            operations_strategy.deep_gemm_num_sms
+            operations_strategy[0].deep_gemm_num_sms
         )
     )
 
     with context:
         outputs_arr = execute_overlapped_operations(
             inputs_arr=inputs_arr,
-            operations_arr=[operations_strategy.operations] * 2,
-            delta_stages=[0, operations_strategy.tbo_delta_stages],
+            operations_arr=[operations_strategy[0].operations, operations_strategy[1].operations],
+            delta_stages=[0, operations_strategy[0].tbo_delta_stages],
         )
 
     return _model_forward_tbo_merge_outputs(*outputs_arr)

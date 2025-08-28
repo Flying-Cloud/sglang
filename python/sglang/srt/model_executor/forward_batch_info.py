@@ -88,6 +88,8 @@ class ForwardMode(IntEnum):
     # Split Prefill for PD multiplexing
     SPLIT_PREFILL = auto()
 
+    LONG_DECODE = auto()
+
     def is_prefill(self):
         return self.is_extend()
 
@@ -136,6 +138,9 @@ class ForwardMode(IntEnum):
 
     def is_split_prefill(self):
         return self == ForwardMode.SPLIT_PREFILL
+
+    def is_long_decode(self):
+        return self == ForwardMode.LONG_DECODE
 
 
 @total_ordering
