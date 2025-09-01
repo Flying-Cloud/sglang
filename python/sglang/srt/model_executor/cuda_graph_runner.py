@@ -54,6 +54,7 @@ from sglang.srt.utils import (
     require_gathered_buffer,
     require_mlp_sync,
     require_mlp_tp_gather,
+    require_kvp_gather,
 )
 
 logger = logging.getLogger(__name__)
@@ -241,6 +242,7 @@ class CudaGraphRunner:
         self.disable_padding = model_runner.server_args.disable_cuda_graph_padding
         self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
         self.require_gathered_buffer = require_gathered_buffer(model_runner.server_args)
+        self.require_gathered_buffer_kvp = require_kvp_gather(model_runner.server_args)
         self.require_mlp_tp_gather = require_mlp_tp_gather(model_runner.server_args)
         self.require_mlp_sync = require_mlp_sync(model_runner.server_args)
         self.require_attn_tp_gather = require_attn_tp_gather(model_runner.server_args)
@@ -333,7 +335,16 @@ class CudaGraphRunner:
                 )
             else:
                 self.encoder_lens = None
-
+            if self.require_gathered_buffer_kvp:
+                self.gathered_buffer_kvp = torch.zeros(
+                    (
+                        self.max_num_token * self.dp_size,
+                        self.model_runner.model_config.num_attention_heads * self.model_runner.model_config.head_dim + self.model_runner.model_config.num_attention_heads,
+                    ),
+                    dtype=self.model_runner.dtype,
+                )
+            else:
+                self.gathered_buffer_kvp = None
             if self.require_gathered_buffer:
                 if self.require_mlp_tp_gather:
                     self.global_num_tokens_gpu = torch.zeros(
@@ -568,6 +579,11 @@ class CudaGraphRunner:
             gathered_buffer = self.gathered_buffer[:num_tokens]
         else:
             gathered_buffer = None
+        
+        if self.require_gathered_buffer_kvp:
+            gathered_buffer_kvp = self.gathered_buffer_kvp[:num_tokens * self.dp_size]
+        else:
+            gathered_buffer_kvp = None
 
         spec_info = self.get_spec_info(num_tokens)
         if self.capture_hidden_mode != CaptureHiddenMode.FULL:
@@ -602,6 +618,7 @@ class CudaGraphRunner:
             global_num_tokens_for_logprob_gpu=self.global_num_tokens_for_logprob_gpu,
             dp_padding_mode=DPPaddingMode.get_default_mode_in_cuda_graph(),
             gathered_buffer=gathered_buffer,
+            gathered_buffer_kvp=gathered_buffer_kvp,
             mrope_positions=mrope_positions,
             spec_algorithm=self.model_runner.spec_algorithm,
             spec_info=spec_info,

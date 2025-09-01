@@ -4,7 +4,11 @@ import functools
 import logging
 from contextlib import contextmanager
 from enum import IntEnum, auto
-from typing import TYPE_CHECKING, List, Tuple
+from math import e
+from tkinter import N
+from typing import TYPE_CHECKING, List, Tuple, Optional
+
+#from pip._vendor.pyparsing import Forward
 
 import torch
 import triton
@@ -28,6 +32,8 @@ _ATTN_TP_RANK = None
 _ATTN_TP_SIZE = None
 _ATTN_DP_RANK = None
 _ATTN_DP_SIZE = None
+_ATTN_KVP_RANK = None
+_ATTN_KVP_SIZE = None
 _LOCAL_ATTN_DP_SIZE = None
 _LOCAL_ATTN_DP_RANK = None
 
@@ -88,6 +94,15 @@ def compute_dp_attention_local_info(
     return local_attn_tp_rank, local_attn_tp_size, local_attn_dp_rank
 
 
+def compute_dp_attention_kvp_info(
+    tp_rank, tp_size, kvp_size):
+    # 默认KVP+DP模式, tp=1
+    attn_dp_size = tp_size // kvp_size
+    attn_kvp_rank = tp_rank // attn_dp_size
+    attn_dp_rank = tp_rank % attn_dp_size
+    
+    return attn_kvp_rank, attn_dp_size, attn_dp_rank
+
 def initialize_dp_attention(
     enable_dp_attention: bool,
     tp_rank: int,
@@ -95,9 +110,13 @@ def initialize_dp_attention(
     dp_size: int,
     moe_dense_tp_size: int,
     pp_size: int,
+    enable_kvp_attention: Optional[bool] = False,
+    kvp_size: Optional[int] = None,
 ):
     global _ATTN_TP_GROUP, _ATTN_TP_RANK, _ATTN_TP_SIZE, _ATTN_DP_RANK, _ATTN_DP_SIZE
     global _LOCAL_ATTN_DP_SIZE, _LOCAL_ATTN_DP_RANK
+    global _ATTN_KVP_GROUP, _ATTN_KVP_RANK, _ATTN_KVP_SIZE
+    global _LOCAL_ATTN_KVP_SIZE, _LOCAL_ATTN_KVP_RANK
 
     from sglang.srt.layers.sampler import SYNC_TOKEN_IDS_ACROSS_TP
 
@@ -117,6 +136,38 @@ def initialize_dp_attention(
     else:
         _ATTN_DP_SIZE = 1
         _LOCAL_ATTN_DP_SIZE = 1
+
+    if enable_kvp_attention:
+        # 目前仅支持KVP+DP，TP自动忽略
+        _ATTN_KVP_SIZE= kvp_size
+        _ATTN_KVP_RANK, _ATTN_DP_SIZE, _ATTN_DP_RANK = compute_dp_attention_kvp_info(
+            tp_rank, tp_size, kvp_size
+        )
+        _LOCAL_ATTN_KVP_SIZE = _ATTN_KVP_SIZE
+        _LOCAL_ATTN_KVP_RANK = _ATTN_KVP_RANK
+        _LOCAL_ATTN_DP_SIZE =  _ATTN_DP_SIZE
+        _LOCAL_ATTN_DP_RANK =  _ATTN_DP_RANK
+        _ATTN_KVP_GROUP = GroupCoordinator(
+            [
+                list(range(head, head + _ATTN_KVP_SIZE))
+                for head in range(0, pp_size * tp_size, _ATTN_KVP_SIZE)
+            ],
+            tp_group.local_rank,
+            torch.distributed.get_backend(tp_group.device_group),
+            use_pynccl=SYNC_TOKEN_IDS_ACROSS_TP,
+            use_pymscclpp=False,
+            use_custom_allreduce=False,
+            use_hpu_communicator=False,
+            use_xpu_communicator=False,
+            use_npu_communicator=False,
+            group_name="attention_kvp",
+        )
+        if moe_dense_tp_size is not None:
+            # raise notimplemented
+            raise NotImplementedError("KVP attention is not supported with moe_dense_tp_size")
+    else:
+        _LOCAL_ATTN_KVP_SIZE = 1
+        _LOCAL_ATTN_KVP_RANK = 1
 
     tp_group = get_tp_group()
     _ATTN_TP_GROUP = GroupCoordinator(
@@ -169,6 +220,27 @@ def get_local_attention_dp_rank():
 def get_local_attention_dp_size():
     assert _LOCAL_ATTN_DP_SIZE is not None, "dp attention not initialized!"
     return _LOCAL_ATTN_DP_SIZE
+
+def get_attention_kvp_group():
+    assert _ATTN_KVP_GROUP is not None, "dp-kvp attention not initialized!"
+    return _ATTN_KVP_GROUP
+
+def get_attention_kvp_rank():
+    assert _ATTN_KVP_RANK is not None, "dp attention not initialized!"
+    return _ATTN_KVP_RANK
+
+def get_attention_kvp_size():
+    assert _ATTN_KVP_SIZE is not None, "dp attention not initialized!"
+    return _ATTN_KVP_SIZE
+
+
+def get_local_attention_kvp_rank():
+    assert _LOCAL_ATTN_KVP_RANK is not None, "dp attention not initialized!"
+    return _LOCAL_ATTN_KVP_RANK
+
+def get_local_attention_kvp_size():
+    assert _LOCAL_ATTN_KVP_SIZE is not None, "dp attention not initialized!"
+    return _LOCAL_ATTN_KVP_SIZE
 
 
 @contextmanager
@@ -250,6 +322,16 @@ def memcpy_triton(dst, src, dim, offset, sz, offset_src):
 
     memcpy_triton_kernel[grid](dst, src, offset, sz, offset_src, chunk_size, BLOCK_SIZE)
 
+def dp_all_gather_for_kvp(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    forward_batch: ForwardBatch,
+    is_partial: bool,
+):
+    # 实现Query的all_gather
+    assert local_tokens.is_contiguous()
+    assert global_tokens.is_contiguous()
+    get_attention_kvp_group().all_gather_into_tensor(global_tokens, local_tokens)
 
 def _dp_gather_via_all_reduce(
     global_tokens: torch.Tensor,

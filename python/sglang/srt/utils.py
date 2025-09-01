@@ -2423,6 +2423,16 @@ def require_mlp_tp_gather(server_args):
     else:
         return False
 
+def require_kvp_gather(server_args):
+    """
+    Check KVP
+    """
+    if server_args.enable_dp_attention:
+        assert server_args.dp_size > 1, "dp_size must be greater than 1"
+        if server_args.enable_kvp_attention:
+            return True
+    return False
+
 
 def require_attn_tp_gather(server_args):
     """

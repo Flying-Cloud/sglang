@@ -43,6 +43,7 @@ from sglang.srt.layers.dp_attention import (
     get_attention_tp_rank,
     get_attention_tp_size,
     get_local_attention_dp_size,
+    get_local_attention_kvp_size,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -299,6 +300,7 @@ class Qwen3MoeAttention(nn.Module):
         dual_chunk_attention_config: Optional[dict[str, Any]] = None,
         alt_stream: Optional[torch.cuda.Stream] = None,
         prefetch_stream: Optional[torch.cuda.Stream] = None,
+        layer_communicator: Optional[LayerCommunicator] = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -373,6 +375,25 @@ class Qwen3MoeAttention(nn.Module):
         self.prefetch_stream = prefetch_stream
         self.fetch_interval = global_server_args_dict["long_decode_vkv_interval"]
 
+
+        self.layer_communicator = layer_communicator
+        from sglang.srt.layers.moe.token_dispatcher import DeepEPDispatcher
+        from sglang.srt.layers.dp_attention import get_attention_kvp_group
+        from sglang.srt.layers.moe.utils import DeepEPMode
+        self.deepep_kvp_dispatcher = DeepEPDispatcher(
+            group=get_attention_kvp_group().device_group,
+            router_topk=1,
+            permute_fusion=True,
+            num_experts=get_attention_kvp_group().world_size,
+            num_local_experts=1,
+            hidden_size = self.head_dim * self.num_heads + self.num_heads,
+            deepep_mode = DeepEPMode.AUTO,
+            async_finish=True,
+            return_recv_hook=True
+        )
+        self.local_dp_size = get_local_attention_dp_size()
+
+
     def _apply_qk_norm(
         self, q: torch.Tensor, k: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -406,6 +427,24 @@ class Qwen3MoeAttention(nn.Module):
         state.hidden_states_after_attn = self.forward_core(
             state.pop("attn_intermediate_state")
         )
+    
+    def op_core_kvp(self, state):
+        hidden_states, forward_batch, inner_state = state.pop("attn_intermediate_state")
+        # inner_state: q, k, v, forward_batch
+        if inner_state is None:
+            return hidden_states
+        # S1: All Gather Query in forwrd_batch.gathered_buffer_kvp
+        # gathered_buffer
+        q = self.layer_communicator.prepare_kvp_query(inner_state[0], inner_state[3])
+        # S2: Local Attention
+        # o,s:[bs*dp_size, num_heads, head_dim],[bs*dp_size,num_heads]
+        o,s = self.attn.forward_decode_kvp(q,inner_state[1],inner_state[2],inner_state[3])
+        
+        # S3: All2All for o,s, todo
+        attn2_states = torch.cat([o.reshape(-1,self.head_dim*self.num_heads),s],dim=-1)
+        # attn2_idx=[[0],[0],...,[0],[1],[1],...,[1],...,[dp_size-1],[dp_size-1],...]的tensor
+        attn2_idx = torch.arange(self.local_dp_size).repeat(self.num_heads)
+
         
     def forward_prepare(
         self,
@@ -468,23 +507,6 @@ class Qwen3MoeDecoderLayer(nn.Module):
         dual_chunk_attention_config = getattr(
             config, "dual_chunk_attention_config", None
         )
-        self.self_attn = Qwen3MoeAttention(
-            hidden_size=self.hidden_size,
-            num_heads=config.num_attention_heads,
-            num_kv_heads=config.num_key_value_heads,
-            layer_id=layer_id,
-            rope_theta=rope_theta,
-            rope_scaling=rope_scaling,
-            max_position_embeddings=max_position_embeddings,
-            head_dim=head_dim,
-            rms_norm_eps=rms_norm_eps,
-            attention_bias=attention_bias,
-            quant_config=quant_config,
-            prefix=add_prefix("self_attn", prefix),
-            dual_chunk_attention_config=dual_chunk_attention_config,
-            alt_stream=alt_stream,
-            prefetch_stream=prefetch_stream,
-        )
 
         self.layer_id = layer_id
 
@@ -527,6 +549,25 @@ class Qwen3MoeDecoderLayer(nn.Module):
             layer_scatter_modes=self.layer_scatter_modes,
             input_layernorm=self.input_layernorm,
             post_attention_layernorm=self.post_attention_layernorm,
+        )
+
+        self.self_attn = Qwen3MoeAttention(
+            hidden_size=self.hidden_size,
+            num_heads=config.num_attention_heads,
+            num_kv_heads=config.num_key_value_heads,
+            layer_id=layer_id,
+            rope_theta=rope_theta,
+            rope_scaling=rope_scaling,
+            max_position_embeddings=max_position_embeddings,
+            head_dim=head_dim,
+            rms_norm_eps=rms_norm_eps,
+            attention_bias=attention_bias,
+            quant_config=quant_config,
+            prefix=add_prefix("self_attn", prefix),
+            dual_chunk_attention_config=dual_chunk_attention_config,
+            alt_stream=alt_stream,
+            prefetch_stream=prefetch_stream,
+            layer_communicator=self.layer_communicator
         )
         # 根据tensor parallel rank分配不同的CPU缓存数据，避免多卡竞争同一内存区域
         self.tp_rank = get_tensor_model_parallel_rank()

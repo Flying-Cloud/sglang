@@ -253,6 +253,8 @@ class ServerArgs:
     enable_flashinfer_mxfp4_moe: bool = False
     scheduler_recv_interval: int = 1
 
+    enable_kvp_attention: bool = False
+
     # Debug tensor dumps
     debug_tensor_dump_output_folder: Optional[str] = None
     debug_tensor_dump_input_file: Optional[str] = None
@@ -1703,6 +1705,11 @@ class ServerArgs:
             "--enable-dp-attention",
             action="store_true",
             help="Enabling data parallelism for attention and tensor parallelism for FFN. The dp size should be equal to the tp size. Currently DeepSeek-V2 and Qwen 2/3 MoE models are supported.",
+        )
+        parser.add_argument(
+            "--enable-kvp-attention",
+            action="store_true",
+            help="Enabling key-value parallel attention.",
         )
         parser.add_argument(
             "--enable-dp-lm-head",

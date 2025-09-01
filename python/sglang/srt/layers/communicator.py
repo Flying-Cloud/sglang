@@ -29,6 +29,7 @@ from sglang.srt.layers.dp_attention import (
     dp_gather_partial,
     dp_reduce_scatter_tensor,
     dp_scatter,
+    dp_all_gather_for_kvp,
     get_attention_dp_size,
     get_attention_tp_rank,
     get_attention_tp_size,
@@ -254,6 +255,17 @@ class LayerCommunicator:
             and forward_batch.dp_padding_mode.is_max_len()
         )
 
+    def prepare_kvp_query(self,
+                          hidden_states: torch.Tensor,
+                          forward_batch: ForwardBatch,
+                          ):
+        # hidden_states: query
+        # All Gather Query for parallel KV Local Attention
+        return CommunicateSimpleFn._all_gather_for_kvp(
+            hidden_states,
+            forward_batch,
+            self._context,
+        )
 
 @dataclass
 class CommunicateContext:
@@ -328,6 +340,34 @@ class CommunicateSimpleFn:
         )
         return hidden_states
 
+    @staticmethod
+    def _all_gather_for_kvp(
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        context: CommunicateContext,
+    ) -> torch.Tensor:
+        # gathered_buffer: sum_len, hidden_dim，需要取[Bs,q_dim]进行传播
+        hidden_states, local_hidden_states = (
+            forward_batch.gathered_buffer_kvp[: forward_batch.input_ids.shape[0]],
+            hidden_states,
+        )
+        dp_all_gather_for_kvp(hidden_states, local_hidden_states, forward_batch)
+        return hidden_states
+
+"""
+    @staticmethod
+    def _gather_for_kvp(
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        context: CommunicateContext,
+    ) -> torch.Tensor:
+        hidden_states, local_hidden_states = (
+            forward_batch.gathered_buffer_kvp[: forward_batch.input_ids.shape[0]],
+            hidden_states,
+        )
+        dp_gather_for_kvp(hidden_states, local_hidden_states, forward_batch)
+        return hidden_states
+"""
 
 class CommunicateWithAllReduceAndLayerNormFn:
     """Besides communication, needs to

@@ -286,6 +286,7 @@ class ForwardBatch:
     dp_local_start_pos: Optional[torch.Tensor] = None  # cached info at runtime
     dp_local_num_tokens: Optional[torch.Tensor] = None  # cached info at runtime
     gathered_buffer: Optional[torch.Tensor] = None
+    gathered_buffer_kvp: Optional[torch.Tensor] = None
     is_extend_in_batch: bool = False
     can_run_dp_cuda_graph: bool = False
     global_forward_mode: Optional[ForwardMode] = None
@@ -649,6 +650,11 @@ class ForwardBatch:
 
         self.gathered_buffer = torch.zeros(
             (buffer_len, model_runner.model_config.hidden_size),
+            dtype=model_runner.dtype,
+            device=model_runner.device,
+        )
+        self.gathered_buffer_kvp = torch.zeros(
+            (buffer_len,  model_runner.model_config.num_attention_heads * model_runner.model_config.head_dim + model_runner.model_config.num_attention_heads),
             dtype=model_runner.dtype,
             device=model_runner.device,
         )

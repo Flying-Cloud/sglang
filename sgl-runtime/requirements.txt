@@ -1,0 +1,14 @@
+# Core dependencies
+numpy>=1.19.0
+torch>=1.12.0
+
+# Build dependencies
+pybind11>=2.6.0
+cmake>=3.18.0
+
+# Development dependencies
+pytest>=6.0.0
+pytest-cov>=2.10.0
+
+# Optional dependencies for CUDA support
+# nvidia-ml-py3  # Uncomment if CUDA support is needed

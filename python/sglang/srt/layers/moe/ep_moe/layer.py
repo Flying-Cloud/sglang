@@ -374,7 +374,7 @@ class DeepEPMoE(EPMoE):
         # TODO: move to the beginning of the file
         from sglang.srt.distributed.parallel_state import get_tp_group
         from sglang.srt.two_batch_overlap import MaybeTboDeepEPDispatcher
-
+        
         self.deepep_dispatcher = MaybeTboDeepEPDispatcher(
             group=get_tp_group().device_group,
             router_topk=self.top_k,
