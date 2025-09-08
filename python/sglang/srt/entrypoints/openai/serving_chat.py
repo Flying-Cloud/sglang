@@ -3,7 +3,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, Dict, List, Optional, Union, Mapping
 
 from fastapi import Request
 from fastapi.responses import ORJSONResponse, StreamingResponse
@@ -459,6 +459,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason = content["meta_info"]["finish_reason"]
                 finish_reason_type = finish_reason["type"] if finish_reason else None
 
+                # Handle continuous usage stats
+                stream_options = request.stream_options
+                if stream_options:
+                    include_usage = stream_options.include_usage
+                    include_continuous_usage = include_usage and \
+                                            stream_options.continuous_usage_stats
+                else:
+                    include_usage, include_continuous_usage = False, False
+
                 # Track finish_reason for each index
                 if finish_reason_type:
                     finish_reasons[index] = finish_reason
@@ -479,6 +488,15 @@ class OpenAIServingChat(OpenAIServingBase):
                         choices=[choice_data],
                         model=request.model,
                     )
+                    if include_continuous_usage:
+                        usage = UsageProcessor.calculate_streaming_usage(
+                            prompt_tokens,
+                            completion_tokens,
+                            cached_tokens,
+                            n_choices=request.n,
+                            enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                        )
+                        chunk.usage = usage
                     yield f"data: {chunk.model_dump_json()}\n\n"
 
                 stream_buffer = stream_buffers.get(index, "")
@@ -505,6 +523,15 @@ class OpenAIServingChat(OpenAIServingBase):
                             choices=[choice_data],
                             model=request.model,
                         )
+                        if include_continuous_usage:
+                            usage = UsageProcessor.calculate_streaming_usage(
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                                n_choices=request.n,
+                                enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                            )
+                            chunk.usage = usage
                         yield f"data: {chunk.model_dump_json()}\n\n"
 
                 # Handle tool calls
@@ -516,6 +543,9 @@ class OpenAIServingChat(OpenAIServingBase):
                         content,
                         request,
                         has_tool_calls,
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens
                     ):
                         if chunk:
                             yield chunk
@@ -545,6 +575,15 @@ class OpenAIServingChat(OpenAIServingBase):
                             choices=[choice_data],
                             model=request.model,
                         )
+                        if include_continuous_usage:
+                            usage = UsageProcessor.calculate_streaming_usage(
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                                n_choices=request.n,
+                                enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                            )
+                            chunk.usage = usage
                         yield f"data: {chunk.model_dump_json()}\n\n"
 
             # Send finish_reason chunks for each index that completed
@@ -576,6 +615,15 @@ class OpenAIServingChat(OpenAIServingBase):
                     model=request.model,
                     usage=None,
                 )
+                if include_continuous_usage:
+                    usage = UsageProcessor.calculate_streaming_usage(
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                        n_choices=request.n,
+                        enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                    )
+                    finish_reason_chunk.usage = usage
                 yield f"data: {finish_reason_chunk.model_dump_json()}\n\n"
 
             # Send hidden states if requested
@@ -601,6 +649,15 @@ class OpenAIServingChat(OpenAIServingBase):
                             ],
                             model=request.model,
                         )
+                        if include_continuous_usage:
+                            usage = UsageProcessor.calculate_streaming_usage(
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                                n_choices=request.n,
+                                enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                            )
+                            hidden_states_chunk.usage = usage
                         yield f"data: {hidden_states_chunk.model_dump_json()}\n\n"
 
             # Additional usage chunk
@@ -891,7 +948,18 @@ class OpenAIServingChat(OpenAIServingBase):
         content: Dict[str, Any],
         request: ChatCompletionRequest,
         has_tool_calls: Dict[int, bool],
+        prompt_tokens: Mapping[int, int],
+        completion_tokens: Mapping[int, int],
+        cached_tokens: Mapping[int, int],
     ):
+        # Handle continuous usage stats
+        stream_options = request.stream_options
+        if stream_options:
+            include_usage = stream_options.include_usage
+            include_continuous_usage = include_usage and \
+                                    stream_options.continuous_usage_stats
+        else:
+            include_usage, include_continuous_usage = False, False
         """Process tool calls in streaming response"""
         if index not in parser_dict:
             parser_dict[index] = FunctionCallParser(
@@ -915,6 +983,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 choices=[choice_data],
                 model=request.model,
             )
+            if include_continuous_usage:
+                usage = UsageProcessor.calculate_streaming_usage(
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                    n_choices=request.n,
+                    enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                )
+                chunk.usage = usage
             yield f"data: {chunk.model_dump_json()}\n\n"
 
         # Yield tool calls
@@ -952,6 +1029,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 choices=[choice_data],
                 model=request.model,
             )
+            if include_continuous_usage:
+                usage = UsageProcessor.calculate_streaming_usage(
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                    n_choices=request.n,
+                    enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                )
+                chunk.usage = usage
             yield f"data: {chunk.model_dump_json()}\n\n"
 
     def _check_for_unstreamed_tool_args(

@@ -119,6 +119,10 @@ class SchedulerMetricsMixin:
             self.stats.token_usage = round(token_usage, 2)
             self.stats.num_queue_reqs = len(self.waiting_queue)
             self.stats.cache_hit_rate = cache_hit_rate
+            self.stats.gen_throughput = self.last_input_throughput
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.stats.num_prefill_infight_queue_reqs = len(self.disagg_prefill_inflight_queue)
+                self.stats.num_prefill_prealloc_queue_reqs = len(self.disagg_prefill_bootstrap_queue.queue)
 
             total_queue_latency = 0
             for req in can_run_list:
@@ -201,6 +205,9 @@ class SchedulerMetricsMixin:
             self.stats.num_grammar_queue_reqs = len(self.grammar_queue)
             self.stats.spec_accept_length = spec_accept_length
             self.stats.total_retracted_reqs = self.total_retracted_reqs
+            if self.disaggregation_mode == DisaggregationMode.DECODE:
+                self.stats.num_decode_prealloc_queue_reqs=len(self.disagg_decode_prealloc_queue.queue)
+                self.stats.num_decode_transfer_queue_reqs = len(self.disagg_decode_transfer_queue.queue)
             self.metrics_collector.log_stats(self.stats)
             self._emit_kv_metrics()
         self._publish_kv_events()

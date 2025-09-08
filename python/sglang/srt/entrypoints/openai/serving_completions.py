@@ -178,6 +178,15 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         echo_text = self._get_echo_text(request, index)
                         text = echo_text + text
 
+                # Handle continuous usage stats
+                stream_options = request.stream_options
+                if stream_options:
+                    include_usage = stream_options.include_usage
+                    include_continuous_usage = include_usage and \
+                                            stream_options.continuous_usage_stats
+                else:
+                    include_usage, include_continuous_usage = False, False
+
                 # Handle logprobs
                 logprobs = None
                 if request.logprobs is not None:
@@ -222,6 +231,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         else None
                     ),
                 )
+
                 chunk = CompletionStreamResponse(
                     id=content["meta_info"]["id"],
                     created=created,
@@ -229,6 +239,14 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     choices=[choice_data],
                     model=request.model,
                 )
+                if include_continuous_usage:
+                    chunk.usage = UsageProcessor.calculate_streaming_usage(
+                            prompt_tokens,
+                            completion_tokens,
+                            cached_tokens,
+                            n_choices=request.n,
+                            enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                        )
 
                 yield f"data: {chunk.model_dump_json()}\n\n"
 
@@ -254,10 +272,18 @@ class OpenAIServingCompletion(OpenAIServingBase):
                             ],
                             model=request.model,
                         )
+                        if include_continuous_usage:
+                            hidden_states_chunk.usage = UsageProcessor.calculate_streaming_usage(
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                                n_choices=request.n,
+                                enable_cache_report=self.tokenizer_manager.server_args.enable_cache_report,
+                            )
                         yield f"data: {hidden_states_chunk.model_dump_json()}\n\n"
 
             # Handle final usage chunk
-            if request.stream_options and request.stream_options.include_usage:
+            if include_usage or include_continuous_usage:
                 usage = UsageProcessor.calculate_streaming_usage(
                     prompt_tokens,
                     completion_tokens,
