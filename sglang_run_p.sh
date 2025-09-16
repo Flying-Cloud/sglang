@@ -1,0 +1,27 @@
+#!/bin/bash
+
+MASTER_IP=$1
+NODE_NUM=$2
+NODE_RANK=$3
+TP_SIZE=$((${NODE_NUM} * 8))
+DP_SIZE=$TP_SIZE
+LOCAL_IP="0.0.0.0"
+IB_DEVICE="mlx5_0,mlx5_1,mlx5_10,mlx5_11,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7,mlx5_8,mlx5_9"
+MODEL_NAME=deepseek
+MODEL_PATH=/mnt/nvme1n1/DeepSeek-V3.1
+
+pkill -9 python
+pkill -9 python3
+pkill -9 sglang
+
+PYTHONUNBUFFERED=1 MC_TE_METRIC=true SGLANG_SET_CPU_AFFINITY=1 SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL=10000000 \
+SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=100000 SGLANG_DISAGGREGATION_WAITING_TIMEOUT=100000 \
+python -m sglang.launch_server --model-path $MODEL_PATH --trust-remote-code --served-model-name $MODEL_NAME \
+    --host $LOCAL_IP --dist-init-addr ${MASTER_IP}:5757 --nnodes $NODE_NUM --node-rank $NODE_RANK \
+    --watchdog-timeout 1000000 --chunked-prefill-size 163840 --mem-fraction-static 0.75 \
+    --max-running-requests 1024 --decode-log-interval 100 --disaggregation-mode prefill \
+    --disaggregation-ib-device $IB_DEVICE  --deepep-mode normal --tp-size $TP_SIZE --dp-size $DP_SIZE \
+    --enable-dp-attention --enable-deepep-moe --moe-dense-tp-size 1 --enable-dp-lm-head \
+    --disable-shared-experts-fusion --disable-custom-all-reduce --enable-two-batch-overlap \
+    --tokenizer-worker-num 2
+
