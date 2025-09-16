@@ -16,6 +16,7 @@ sudo reboot
 开启成功后可以通过以下命令校验：
 ```bash
 lsmod | grep nvidia
+grep -e "EnableStreamMemOPs" -e "RegistryDwords" /proc/driver/nvidia/params
 ```
 输出 `EnableStreamMemOPs=1`, 可以先跑下DeepEP单测, 确认集群的通信性能是否正常。
 
