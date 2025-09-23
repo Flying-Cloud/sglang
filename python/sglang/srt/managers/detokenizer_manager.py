@@ -110,6 +110,8 @@ class DetokenizerManager(MultiTokenizerMixin):
             ]
         )
 
+        self.logger_counter = 0
+
     def event_loop(self):
         """The event loop that handles requests"""
         while True:
@@ -206,16 +208,20 @@ class DetokenizerManager(MultiTokenizerMixin):
             )
             surr_ids.append(s.decode_ids[s.surr_offset : s.read_offset])
 
-        # TODO(lmzheng): handle skip_special_tokens/spaces_between_special_tokens per request
+        # TODO(buhe): handle skip_special_tokens/spaces_between_special_tokens
+        if recv_obj.skip_special_tokens[0] or recv_obj.spaces_between_special_tokens[0]:
+            if self.logger_counter == 0:
+                logger.warning("We force skip_special_tokens/spaces_between_special_tokens to be set to False, otherwise tokenizer.batch_decode will be very slow. ")
+            self.logger_counter = (self.logger_counter + 1) % 1000
         surr_texts = self.tokenizer.batch_decode(
             surr_ids,
-            skip_special_tokens=recv_obj.skip_special_tokens[0],
-            spaces_between_special_tokens=recv_obj.spaces_between_special_tokens[0],
+            skip_special_tokens=False,
+            spaces_between_special_tokens=False,
         )
         read_texts = self.tokenizer.batch_decode(
             read_ids,
-            skip_special_tokens=recv_obj.skip_special_tokens[0],
-            spaces_between_special_tokens=recv_obj.spaces_between_special_tokens[0],
+            skip_special_tokens=False,
+            spaces_between_special_tokens=False,
         )
 
         # Incremental decoding
