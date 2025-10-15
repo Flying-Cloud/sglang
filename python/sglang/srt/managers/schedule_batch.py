@@ -108,6 +108,8 @@ GLOBAL_SERVER_ARGS_KEYS = [
     "quantization",
     "enable_custom_logit_processor",
     "disaggregation_mode",
+    "enable_cpu_pinned",
+    "pinned_expert_num",
 ]
 
 # Put some global args for easy access

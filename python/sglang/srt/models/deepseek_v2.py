@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from torch import nn
 from tqdm import tqdm
 from transformers import PretrainedConfig
+import torch.distributed as dist
 
 from sglang.srt.distributed import (
     get_moe_expert_parallel_world_size,
@@ -34,12 +35,13 @@ from sglang.srt.distributed import (
     get_tensor_model_parallel_world_size,
     parallel_state,
     tensor_model_parallel_all_reduce,
+    get_tp_group,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation, get_global_expert_location_metadata
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
@@ -118,6 +120,7 @@ from sglang.srt.utils import (
     make_layers,
     use_intel_amx_backend,
 )
+from sglang.srt.moe.expert_host_registry import get_expert_host_registry
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
@@ -2144,6 +2147,7 @@ class DeepseekV2ForCausalLM(nn.Module):
                 if isinstance(layer.mlp, DeepseekV2MoE)
             }
         )
+        self.cpu_pinned = global_server_args_dict.get("enable_cpu_pinned", False)
 
     @property
     def routed_experts_weights_of_layer(self):
@@ -2442,8 +2446,36 @@ class DeepseekV2ForCausalLM(nn.Module):
                         module.weight, module.weight_scale_inv, weight_block_size
                     )
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
-
+# Method 1: use shared memory to pinned, sometimes fail, do not know why.
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False, cpu_pinned = False):
+        '''
+        if cpu_pinned:
+            # Step1 : rank 0 in charge of register pinned shared memory
+            #expert_location_metadata = get_global_expert_location_metadata()
+            #print(expert_location_metadata)
+            registry = get_expert_host_registry()
+            if get_tp_group().local_rank == 0:
+                for layer_id in range(self.model.start_layer, self.model.end_layer // 4):
+                    layer = self.model.layers[layer_id]
+                    if not isinstance(layer.mlp, DeepseekV2MoE):
+                        continue
+                    experts_module = layer.mlp.experts
+                    param_tensors = [
+                        p.data for name, p in experts_module.named_parameters() if name not in ["correction_bias"]
+                    ]
+                    src_w13 = param_tensors[0][0]
+                    offs    = src_w13.shape[0] // 2
+                    src_w2  = param_tensors[1][0]
+                    for expert_id in range(layer.config.n_routed_experts):
+                        registry.init_pinned_copies(layer_id, expert_id, 0, src_w13[:offs,:])
+                        registry.init_pinned_copies(layer_id, expert_id, 1, src_w13[:offs,:])
+                        registry.init_pinned_copies(layer_id, expert_id, 2, src_w2)
+            dist.monitored_barrier(
+                group=get_tp_group().cpu_group,
+                wait_all_ranks=True,
+            )
+            logger.info("Create Pinned Shared Memory for MoE Experts Successfully.")
+        '''
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
                 num_nextn_layers = self.config.num_nextn_predict_layers
@@ -2579,6 +2611,8 @@ class DeepseekV2ForCausalLM(nn.Module):
                         name = name.replace(weight_name, param_name)
                         param = params_dict[name]
                         weight_loader = param.weight_loader
+                        # step2: copy weights to shared pinned memory if needed
+                        cpu_pinned_t = cpu_pinned
                         futures.append(
                             executor.submit(
                                 weight_loader,
@@ -2587,6 +2621,7 @@ class DeepseekV2ForCausalLM(nn.Module):
                                 name,
                                 shard_id=shard_id,
                                 expert_id=expert_id,
+                                cpu_pinned=cpu_pinned_t,
                             )
                         )
                         break
@@ -2681,7 +2716,50 @@ class DeepseekV2ForCausalLM(nn.Module):
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
-        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)  
+        '''      
+        # After weights are loaded and processed, connect to all pinned memory
+        # Step3: Other rank pinned shared Memory
+        if cpu_pinned:
+            registry = get_expert_host_registry()
+            for layer_id in range(self.model.start_layer, self.model.end_layer // 4):
+                layer = self.model.layers[layer_id]
+                #if layer_id <= 21:
+                #    continue
+                if not isinstance(layer.mlp, DeepseekV2MoE):
+                    continue
+                experts_module = layer.mlp.experts
+                # Collect expert parameters tensors in a stable order
+                param_tensors = [
+                    p.data for name, p in experts_module.named_parameters() if name not in ["correction_bias"]
+                ]
+                src_w13 = param_tensors[0][0]
+                src_w2  = param_tensors[1][0]
+                for expert_id in range(layer.config.n_routed_experts):
+                    registry.ensure_pinned_copies(
+                        layer_id = layer_id,
+                        expert_idx = expert_id,
+                        param_idx = 0,
+                        src = src_w13
+                    )
+                    registry.ensure_pinned_copies(
+                        layer_id = layer_id,
+                        expert_idx = expert_id,
+                        param_idx = 1,
+                        src = src_w2
+                    )
+                    #if layer_id == 10 and expert_id == 10:
+                    #    key = (layer_id, expert_id, 0)
+                    #    logger.info(f"w13 slice pinned: {registry._store[key][0][100,:32]}")
+                logger.info(f"Layer {layer_id} connect pinned memory")
+            logger.info("Connect Pinned Memory for DeepseekV2 MoE Experts Successfully.")
+            # 打印每个rank上所负责的name
+            # name: w13_weight,w2_weight,w13_weight_scale_inv, w2_weight_scale_inv
+            # w13: [16,4096,7168]
+            # w2 : [16,7168,2048]
+            # w13_weight_scale_inv: [16,32,56]
+            # w2_weight_scale_inv:  [16,56,16]
+        '''
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

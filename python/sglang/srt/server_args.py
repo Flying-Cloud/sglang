@@ -306,6 +306,10 @@ class ServerArgs:
     enable_triton_kernel_moe: bool = False
     enable_flashinfer_mxfp4_moe: bool = False
 
+    # cpu_pinned
+    enable_cpu_pinned: bool = False
+    pinned_expert_num: int = 64
+
     def __post_init__(self):
         # Check deprecated arguments
         if self.enable_ep_moe:
@@ -2068,6 +2072,18 @@ class ServerArgs:
             "--enable-flashinfer-mxfp4-moe",
             action="store_true",
             help="(Deprecated) Enable FlashInfer MXFP4 MoE backend for modelopt_fp4 quant on Blackwell.",
+        )
+
+        parser.add_argument(
+            "--enable-cpu-pinned",
+            action="store_true",
+            help="Enable CPU memory pinning for faster CPU-GPU transfer.",
+        )
+        parser.add_argument(
+            "--pinned-expert-num",
+            type=int,
+            default=ServerArgs.pinned_expert_num,
+            help="Number of pinned experts in EP MoE.",
         )
 
     @classmethod

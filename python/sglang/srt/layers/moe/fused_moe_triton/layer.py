@@ -51,6 +51,9 @@ if is_flashinfer_available():
         shuffle_matrix_a,
         shuffle_matrix_sf_a,
     )
+from sglang.srt.layers.utils import get_layer_id
+from sglang.srt.moe.expert_host_registry import get_expert_host_registry
+
 
 _is_hip = is_hip()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -138,6 +141,7 @@ class FusedMoE(torch.nn.Module):
         gemm1_clamp_limit: Optional[float] = None,
         use_weight_loader_fused: bool = False,
         with_bias=False,
+        cpu_pinned = False,
     ):
         super().__init__()
 
@@ -226,6 +230,19 @@ class FusedMoE(torch.nn.Module):
             ),
             with_bias=with_bias,
         )
+        self.cpu_pinned = global_server_args_dict.get("enable_cpu_pinned", False)
+        self.pinned_expert_num = global_server_args_dict.get("pinnede_expert_num", 64)
+        self.cpu_expert_map = torch.arange(self.pinned_expert_num, dtype=torch.int32)
+        if hasattr(self, "w13_weight_scale_inv") and self.cpu_pinned:
+            #logger.info("Init Global weight scale inv")
+            self.global_w13_weight_scale_inv = torch.ones(num_experts,
+                                            self.w13_weight_scale_inv.shape[1],
+                                            self.w13_weight_scale_inv.shape[2],
+                                            dtype = self.w13_weight_scale_inv.dtype)
+            self.global_w2_weight_scale_inv  = torch.ones(num_experts,
+                                            self.w2_weight_scale_inv.shape[1],
+                                            self.w2_weight_scale_inv.shape[2],
+                                            dtype = self.w2_weight_scale_inv.dtype)
 
     def _load_per_tensor_weight_scale(
         self,
@@ -253,6 +270,10 @@ class FusedMoE(torch.nn.Module):
         loaded_weight: torch.Tensor,
         tp_rank: int,
         is_bias: bool = False,
+        global_expert_id: int = None,
+        layer_id: int = None,
+        is_scale: bool = None,
+        expert_id: int = -1,
     ):
         # Load grouped weight scales for group quantization
         # or model weights
@@ -264,6 +285,10 @@ class FusedMoE(torch.nn.Module):
                 expert_data=expert_data,
                 tp_rank=tp_rank,
                 is_bias=is_bias,
+                global_expert_id = global_expert_id,
+                layer_id = layer_id,
+                is_scale = is_scale,
+                expert_id= expert_id
             )
         elif shard_id in ("w1", "w3", "w13"):
             self._load_w13(
@@ -273,6 +298,10 @@ class FusedMoE(torch.nn.Module):
                 expert_data=expert_data,
                 tp_rank=tp_rank,
                 is_bias=is_bias,
+                global_expert_id = global_expert_id,
+                layer_id = layer_id,
+                is_scale = is_scale,
+                expert_id= expert_id
             )
 
     def _load_per_channel_weight_scale(
@@ -303,8 +332,13 @@ class FusedMoE(torch.nn.Module):
         loaded_weight: torch.Tensor,
         tp_rank: int,
         is_bias: bool = False,
+        global_expert_id: int = None,
+        layer_id: int = None,
+        is_scale: bool = None,
+        expert_id: int = -1,
     ):
-
+        #if global_expert_id == 10 and layer_id == 10:
+        #    logger.info(f"w13 slice not pinned: {loaded_weight[100,:32]}")
         # Index the loaded weight for tp sharding.
         # gate_up_proj: "MergedColumnParallel", so tp sharding on output_dim
         assert shard_id in {"w1", "w3", "w13"}
@@ -352,8 +386,28 @@ class FusedMoE(torch.nn.Module):
                 )
 
             expert_data = expert_data.narrow(shard_dim, start, shard_size)
-        expert_data.copy_(loaded_weight)
-
+        if expert_id != -1:
+            expert_data.copy_(loaded_weight)
+        if is_scale is None:
+            if global_expert_id is not None and layer_id is not None and global_expert_id in self.cpu_expert_map:
+                registry = get_expert_host_registry()
+                param_idx = 0 if shard_id == 'w1' else 1
+                numa_node = 0 if (get_tp_group().local_rank <= 3) else 1
+                registry.init_pinned_copies(
+                    layer_id = layer_id,
+                    expert_idx = global_expert_id,
+                    param_idx = param_idx,
+                    src = expert_data,
+                    numa_node = numa_node
+                )
+        if is_scale is True and global_expert_id is not None:
+            offs = self.global_w13_weight_scale_inv.shape[1] // 2
+            if shard_id == 'w1':
+                self.global_w13_weight_scale_inv[global_expert_id][:offs, :].copy_(expert_data)
+            elif shard_id == 'w3':
+                self.global_w13_weight_scale_inv[global_expert_id][offs:, :].copy_(expert_data)
+            else:
+                raise NotImplementedError
     def _load_w2(
         self,
         expert_data: torch.Tensor,
@@ -362,6 +416,10 @@ class FusedMoE(torch.nn.Module):
         loaded_weight: torch.Tensor,
         tp_rank: int,
         is_bias: bool = False,
+        global_expert_id: int = None,
+        layer_id: int = None,
+        is_scale: bool = None,
+        expert_id: int = -1,
     ):
         """Load w2 weights for down projection.
 
@@ -420,7 +478,23 @@ class FusedMoE(torch.nn.Module):
                 )
 
         # w2, down_proj: Load into only logical weight of w2.
-        expert_data.copy_(loaded_weight)
+        if expert_id != -1:
+            expert_data.copy_(loaded_weight)
+        if is_scale is None:
+            if global_expert_id is not None and layer_id is not None and global_expert_id in self.cpu_expert_map:
+                registry = get_expert_host_registry()
+                numa_node = 0 if (get_tp_group().local_rank <= 3) else 1
+                registry.init_pinned_copies(
+                    layer_id = layer_id,
+                    expert_idx = global_expert_id,
+                    param_idx = 2,
+                    src = expert_data,
+                    numa_node = numa_node
+                )
+        if is_scale is True and global_expert_id is not None:
+            self.global_w2_weight_scale_inv[global_expert_id].copy_(expert_data)
+            
+
 
     def _load_single_value(
         self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, expert_id: int
@@ -463,6 +537,7 @@ class FusedMoE(torch.nn.Module):
         weight_name: str,
         shard_id: str,
         expert_id: Optional[int],
+        cpu_pinned: bool = False,
     ) -> None:
 
         # if expert_id is None, then
@@ -510,6 +585,7 @@ class FusedMoE(torch.nn.Module):
                 weight_name=weight_name,
                 shard_id=shard_id,
                 expert_id=physical_expert_id,
+                cpu_pinned = cpu_pinned,
             )
 
     def _weight_loader_physical(
@@ -519,19 +595,127 @@ class FusedMoE(torch.nn.Module):
         weight_name: str,
         shard_id: str,
         expert_id: int,
+        cpu_pinned: bool = False
     ) -> None:
-
+        global_expert_id = expert_id if cpu_pinned else None
+        layer_id = get_layer_id(weight_name) if cpu_pinned else None
         expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
         if expert_id == -1:
+            # Fake
+            self._weight_loader_pinned(
+                param=param,
+                loaded_weight=loaded_weight,
+                weight_name=weight_name,
+                shard_id=shard_id,
+                expert_id=expert_id,
+                global_expert_id=global_expert_id,
+                layer_id = layer_id
+            )
             return
+        # w13_weight_scale_inv? w2_weight_scale_inv?
         self._weight_loader_impl(
             param=param,
             loaded_weight=loaded_weight,
             weight_name=weight_name,
             shard_id=shard_id,
             expert_id=expert_id,
+            global_expert_id=global_expert_id,
+            layer_id = layer_id
+        )
+    def _weight_loader_pinned(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+        global_expert_id: int = None,
+        layer_id: int = None,
+    ) -> None:
+
+        tp_rank = self.moe_tp_rank
+
+        # compressed-tensors checkpoints with packed weights are stored flipped
+        # TODO (mgoin): check self.quant_method.quant_config.quant_format
+        # against known CompressionFormat enum values that have this quality
+        loaded_weight = (
+            loaded_weight.t().contiguous()
+            if (
+                self.quant_method.__class__.__name__
+                == "CompressedTensorsWNA16MoEMethod"
+            )
+            else loaded_weight
         )
 
+        if shard_id not in ("w1", "w2", "w3"):
+            raise ValueError(
+                f"shard_id must be ['w1','w2','w3'] but " f"got {shard_id}."
+            )
+
+        # Flashinfer assumes w31 format for w13_weight. Same for the scales.
+        if should_use_flashinfer_trtllm_moe():
+            shard_id = {"w1": "w3", "w3": "w1", "w2": "w2"}[shard_id]
+
+        WEIGHT_SCALE_SUPPORTED = [e.value for e in FusedMoeWeightScaleSupported]
+        # Fetch the dim to shard the parameter/loaded weight
+        # based on the shard id. This will be whatever
+        # dimension intermediate_size is used.
+        SHARD_ID_TO_SHARDED_DIM = {"w1": 0, "w2": 1, "w3": 0}
+        
+        # Fake Data
+        expert_data = torch.zeros_like(param.data[0])
+
+        # is_transposed: if the dim to shard the weight
+        # should be flipped. Required by GPTQ, compressed-tensors
+        # should be whatever dimension intermediate_size is
+        is_transposed = getattr(param, "is_transposed", False)
+        shard_dim = SHARD_ID_TO_SHARDED_DIM[shard_id]
+        if self.use_triton_kernels:
+            is_transposed = True
+        if is_transposed:
+            shard_dim = int(not shard_dim)
+
+        # Case weight scales and zero_points
+        if "scale" in weight_name or "zero" in weight_name or "offset" in weight_name:
+            # load the weight scales and zp based on the quantization scheme
+            # supported weight scales/zp can be found in
+            # FusedMoeWeightScaleSupported
+            # TODO @dsikka: once hardened, refactor to use vLLM Parameters
+            # specific to each case
+            quant_method = getattr(param, "quant_method", None)
+            if quant_method in [
+                FusedMoeWeightScaleSupported.GROUP.value,
+                FusedMoeWeightScaleSupported.BLOCK.value,
+            ]:
+                self._load_model_weight_or_group_weight_scale(
+                    shard_id=shard_id,
+                    shard_dim=shard_dim,
+                    loaded_weight=loaded_weight,
+                    expert_data=expert_data,
+                    tp_rank=tp_rank,
+                    global_expert_id = global_expert_id,
+                    layer_id = layer_id,
+                    is_scale = True,
+                    expert_id = expert_id
+                )
+            del expert_data
+            return
+
+        # Case model weights
+        if "weight" in weight_name:
+            self._load_model_weight_or_group_weight_scale(
+                shard_id=shard_id,
+                shard_dim=shard_dim,
+                loaded_weight=loaded_weight,
+                expert_data=expert_data,
+                tp_rank=tp_rank,
+                global_expert_id = global_expert_id,
+                layer_id = layer_id,
+                expert_id = expert_id
+            )
+            del expert_data
+            return
+        
     def _weight_loader_impl(
         self,
         param: torch.nn.Parameter,
@@ -539,6 +723,8 @@ class FusedMoE(torch.nn.Module):
         weight_name: str,
         shard_id: str,
         expert_id: int,
+        global_expert_id: int = None,
+        layer_id: int = None,
     ) -> None:
 
         tp_rank = self.moe_tp_rank
@@ -676,6 +862,10 @@ class FusedMoE(torch.nn.Module):
                     loaded_weight=loaded_weight,
                     expert_data=expert_data,
                     tp_rank=tp_rank,
+                    global_expert_id = global_expert_id,
+                    layer_id = layer_id,
+                    is_scale = True,
+                    expert_id = expert_id
                 )
             elif quant_method == FusedMoeWeightScaleSupported.TENSOR.value:
                 # INT4-FP8 (INT4 MoE Weight, FP8 Compute): Adjust FP8 per-tensor scaling number for e4m3fnuz (AMD)
@@ -710,6 +900,9 @@ class FusedMoE(torch.nn.Module):
                 loaded_weight=loaded_weight,
                 expert_data=expert_data,
                 tp_rank=tp_rank,
+                global_expert_id = global_expert_id,
+                layer_id = layer_id,
+                expert_id = expert_id
             )
             return
 
