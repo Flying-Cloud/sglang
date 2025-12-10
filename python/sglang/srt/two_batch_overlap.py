@@ -791,6 +791,7 @@ def model_forward_maybe_tbo(
     input_data_scatter_mode: ScatterMode,
     residual: Optional[torch.Tensor],
     zero_allocator: Optional[BumpAllocator] = None,
+    cpu_pinned: bool = False,
 ):
     inputs = dict(
         positions=positions,
@@ -804,11 +805,24 @@ def model_forward_maybe_tbo(
         layers, forward_batch.global_forward_mode
     )
     if enable_tbo:
+        if cpu_pinned:
+            operations_strategy_b = OperationsStrategy.init_new_tbo_pcie(
+                layers, forward_batch.global_forward_mode
+            )
+            return _model_forward_tbo(
+                inputs=inputs,
+                operations_strategy=operations_strategy,
+                input_data_scatter_mode=input_data_scatter_mode,
+                layer_input_scatter_mode=layer_input_scatter_mode,
+                operations_strategy_b=operations_strategy_b,
+                cpu_pinned=True,
+            )
         return _model_forward_tbo(
             inputs=inputs,
             operations_strategy=operations_strategy,
             input_data_scatter_mode=input_data_scatter_mode,
             layer_input_scatter_mode=layer_input_scatter_mode,
+            cpu_pinned=False,
         )
     else:
         return _model_forward_non_tbo(inputs, operations_strategy)
@@ -819,6 +833,8 @@ def _model_forward_tbo(
     operations_strategy: OperationsStrategy,
     input_data_scatter_mode: ScatterMode,
     layer_input_scatter_mode: ScatterMode,
+    operations_strategy_b: OperationsStrategy = None,
+    cpu_pinned: bool = False,
 ):
     inputs_arr = _model_forward_tbo_split_inputs(
         **inputs,
@@ -836,11 +852,18 @@ def _model_forward_tbo(
     )
 
     with context:
-        outputs_arr = execute_overlapped_operations(
-            inputs_arr=inputs_arr,
-            operations_arr=[operations_strategy.operations] * 2,
-            delta_stages=[0, operations_strategy.tbo_delta_stages],
-        )
+        if cpu_pinned:
+            outputs_arr = execute_overlapped_operations(
+                inputs_arr=inputs_arr,
+                operations_arr=[operations_strategy_b.operations, operations_strategy.operations],
+                delta_stages=[0, operations_strategy.tbo_delta_stages],
+            )
+        else:
+            outputs_arr = execute_overlapped_operations(
+                inputs_arr=inputs_arr,
+                operations_arr=[operations_strategy.operations] * 2,
+                delta_stages=[0, operations_strategy.tbo_delta_stages],
+            )
 
     return _model_forward_tbo_merge_outputs(*outputs_arr)
 

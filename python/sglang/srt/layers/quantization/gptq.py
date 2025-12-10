@@ -52,8 +52,8 @@ from sglang.srt.utils import is_cuda
 _is_cuda = is_cuda()
 
 if _is_cuda:
-    from sgl_kernel import fused_marlin_moe, gptq_gemm, gptq_marlin_repack, gptq_shuffle
-
+    #from sgl_kernel import fused_marlin_moe, gptq_gemm, gptq_marlin_repack, gptq_shuffle
+    from sgl_kernel import gptq_marlin_repack, gptq_shuffle
 
 logger = logging.getLogger(__name__)
 ScalarType, scalar_types = get_scalar_types()
@@ -1070,7 +1070,7 @@ class GPTQMarlinMoEMethod(FusedMoEMethodBase):
         x = x.half()
 
         topk_weights, topk_ids, router_logits = topk_output
-
+        return None
         return fused_marlin_moe(
             x,
             layer.w13_qweight,

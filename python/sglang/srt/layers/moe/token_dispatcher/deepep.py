@@ -20,7 +20,9 @@ from sglang.srt.utils import (
     is_npu,
     load_json_config,
 )
-
+from sglang.srt.managers.schedule_batch import global_server_args_dict
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.distributed.parallel_state import get_moe_expert_parallel_world_size
 _is_npu = is_npu()
 
 try:
@@ -121,6 +123,7 @@ class DeepEPBuffer:
         num_max_dispatch_tokens_per_rank: int = -1,
         num_experts: int = -1,
     ):
+        num_experts = num_experts + global_server_args_dict['num_vexpert_buffer'] * get_moe_expert_parallel_world_size()  if global_server_args_dict['enable_cpu_pinned'] else num_experts
         if cls._buffer is not None:
             return cls._buffer
 

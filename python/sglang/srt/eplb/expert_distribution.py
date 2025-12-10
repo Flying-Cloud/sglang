@@ -27,12 +27,14 @@ import torch.distributed
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.managers.schedule_batch import global_server_args_dict
 from sglang.srt.utils import Withable, get_bool_env_var
+from sglang.srt.distributed.parallel_state import get_moe_expert_parallel_world_size
 
 logger = logging.getLogger(__name__)
 
 # --------------------------------------- Entrypoint -----------------------------------------
-
+cpu_pinned = global_server_args_dict['enable_cpu_pinned']
 _OutputMode = Literal["file", "object"]
 
 
@@ -249,6 +251,11 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     def dump_record(self, output_mode: _OutputMode = "file"):
         """Dump the expert distribution record and reset the recorder after dumping."""
         output = self._accumulator.dump(output_mode=output_mode)
+        self._reset()
+        return output
+
+    def dump_record_with_node(self, output_mode: _OutputMode = "file"):
+        output = self._accumulator.dump_with_node(output_mode=output_mode)
         self._reset()
         return output
 
@@ -532,7 +539,14 @@ class _DeepepLowLatencySinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
     ):
         # Most naive implementation, can optimize later
         self._data[layer_idx, :] += local_physical_count_of_layer
-
+    '''
+    def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
+        topk_ids = topk_ids.flatten()
+        mask = topk_ids != -1
+        self._data2[layer_idx, :].scatter_add_(
+            dim=0, index=topk_ids.masked_fill(~mask, 0).long(), src=mask.int()
+        )
+    '''
 
 def _convert_local_to_global_physical_count(
     local_physical_count: torch.Tensor,
@@ -612,11 +626,11 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
         super().__init__(*args, **kwargs)
 
         self._enable = self._server_args.enable_expert_distribution_metrics
-
+        self._rank = torch.distributed.get_rank()
+        self._ep_size = get_moe_expert_parallel_world_size()
         if self._enable:
             window_sizes = [10, 100, 1000]
             self._history = _DequeCollection(maxlens=window_sizes)
-            self._rank = torch.distributed.get_rank()
 
     def append(
         self,
@@ -769,12 +783,24 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         self._global_physical_count_of_buffered_step.reset()
 
     def dump(self, output_mode: _OutputMode):
-        logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            self._global_physical_count_of_buffered_step.get_all(),
-            num_layers=self._expert_location_metadata.num_layers,
-            num_logical_experts=self._expert_location_metadata.num_logical_experts,
-            physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
-        )
+        if cpu_pinned:
+            logical_count_of_buffered_step, _,_= _convert_global_physical_count_to_logical_count_with_node(
+                self._global_physical_count_of_buffered_step.get_all(),
+                num_layers=self._expert_location_metadata.num_layers,
+                num_logical_experts=self._expert_location_metadata.num_logical_experts,
+                num_physical_experts=self._expert_location_metadata.num_physical_experts,
+                num_nodes=self._ep_size // 8,
+                node_id=self._rank // 8,
+                rank = self._rank,
+                physical_to_logical_map=self._expert_location_metadata.physical_to_logical_plus_virtual_map,
+            )
+        else:   
+            logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
+                self._global_physical_count_of_buffered_step.get_all(),
+                num_layers=self._expert_location_metadata.num_layers,
+                num_logical_experts=self._expert_location_metadata.num_logical_experts,
+                physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
+            )
 
         if self._first_dump:
             self._first_dump = False
@@ -789,6 +815,54 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             logical_count=logical_count_of_buffered_step,
         )
 
+        if output_mode == "file":
+            if self._rank == 0:
+                _dump_to_file(f"expert_distribution_recorder_{time.time()}.pt", output)
+        elif output_mode == "object":
+            return output
+        else:
+            raise NotImplementedError
+
+    def dump_with_node(self, output_mode: _OutputMode):
+        # cpu_pinned only
+        if cpu_pinned:
+            logical_count_of_buffered_step,logical_node_count, rank_ratio= _convert_global_physical_count_to_logical_count_with_node(
+                self._global_physical_count_of_buffered_step.get_all(),
+                num_layers=self._expert_location_metadata.num_layers,
+                num_logical_experts=self._expert_location_metadata.num_logical_experts,
+                num_physical_experts=self._expert_location_metadata.num_physical_experts,
+                num_nodes=self._expert_location_metadata.num_nodes,
+                node_id=self._rank // 8,
+                rank = self._rank,
+                physical_to_logical_map=self._expert_location_metadata.physical_to_logical_plus_virtual_map,
+            )
+        else:
+            logical_count_of_buffered_step,logical_node_count, rank_ratio= _convert_global_physical_count_to_logical_count_with_node(
+                self._global_physical_count_of_buffered_step.get_all(),
+                num_layers=self._expert_location_metadata.num_layers,
+                num_logical_experts=self._expert_location_metadata.num_logical_experts,
+                num_physical_experts=self._expert_location_metadata.num_physical_experts,
+                num_nodes=self._ep_size // 8,
+                node_id=self._rank // 8,
+                rank = self._rank,
+                physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
+            )
+        torch.distributed.all_reduce(
+            logical_count_of_buffered_step, op=torch.distributed.ReduceOp.SUM
+        )
+        #[node_id, whatever, num_layers, num_logical_experts]
+        torch.distributed.all_reduce(
+            logical_node_count, op=torch.distributed.ReduceOp.SUM
+        )
+        torch.distributed.all_reduce(
+            rank_ratio, op=torch.distributed.ReduceOp.SUM
+        )
+        output = dict(
+            rank=self._rank,
+            logical_count=logical_count_of_buffered_step,
+            logical_node_count=logical_node_count,
+            rank_ratio=rank_ratio,
+        )
         if output_mode == "file":
             if self._rank == 0:
                 _dump_to_file(f"expert_distribution_recorder_{time.time()}.pt", output)
@@ -894,6 +968,64 @@ def _convert_global_physical_count_to_logical_count(
     )
     return logical_count
 
+def _convert_global_physical_count_to_logical_count_with_node(
+    global_physical_count: torch.Tensor,
+    num_layers: int,
+    num_logical_experts: int,
+    num_physical_experts: int,
+    num_nodes: int,
+    node_id: int,
+    rank: int,
+    physical_to_logical_map: torch.Tensor,
+):
+    """
+    args:
+    global_physical_count: (whatever, num_layers, num_physical_experts), 
+    # 有两种情况，global统计的是当前rank的流量分发情况，另一种是流量接收情况
+    # 前者的信息更加全面，而后者的统计要更为方便
+    physical_to_logical_map: (num_layers, num_physical_experts), e.g. (61, 288)
+    return:
+    logical_count: (whatever, num_layers, num_logical_experts)
+    logical_node_count: (num_nodes, dim_extra, num_layers, num_logical_experts)
+    rank_ratio: (num_gpus, whatever, num_layers), 统计当前rank的流量有多少是在节点内的
+    """
+    # logical_node_count 记录每个专家的流量来自哪里，在node维度上求和后与logical_count一致
+    # local_rank_count:  则记录该rank上的流量分布, 通过统计global_physical_count在experts上的分布来得到
+    # local_rank_count[i,j,k] = global_physical_count[i,j,k*num_physical_experts_per_node:k*num_physical_experts_per_node+num_physical_experts_per_node].sum(dim=-1)
+    dim_extra, _, _ = global_physical_count.shape
+    dtype = global_physical_count.dtype
+    device = global_physical_count.device
+
+    logical_count = torch.zeros(
+        (dim_extra, num_layers, num_logical_experts), dtype=dtype, device=device
+    )
+    logical_count.scatter_add_(
+        dim=2,
+        index=physical_to_logical_map[:,:num_physical_experts].unsqueeze(0)
+        .expand(dim_extra, -1, -1)
+        .to(torch.int64),
+        src=global_physical_count,
+    )
+    logical_node_count = torch.zeros(
+        (num_nodes, dim_extra, num_layers, num_logical_experts), dtype = dtype, device = device
+    )
+    logical_node_count[node_id,:,:,:] = logical_count
+    num_physical_experts_per_node = num_physical_experts // num_nodes
+    # local_rank_count[i,j,k] = global_physical_count[i,j,k*num_physical_experts_per_node:k*num_physical_experts_per_node+num_physical_experts_per_node].sum(dim=-1)
+    reshaped = global_physical_count.view(
+    dim_extra,           # batch / dim_extra
+    num_layers,          # 层数
+    num_nodes,           # 节点数
+    num_physical_experts_per_node
+    )
+    print(f"reshaped: {reshaped[20][10]}")
+    local_rank_count = reshaped.sum(dim=-1)
+    local_rank_count = local_rank_count[:,:,node_id] / local_rank_count.sum(dim=-1)
+    rank_ratio = torch.zeros(
+        (num_nodes * 8 , dim_extra, num_layers), dtype = local_rank_count.dtype, device = device
+    )
+    rank_ratio[rank] = local_rank_count
+    return logical_count,logical_node_count,rank_ratio
 
 def compute_gpu_physical_count(
     physical_count_of_whatever: torch.Tensor,  # (..., num_layer, num_physical_expert)

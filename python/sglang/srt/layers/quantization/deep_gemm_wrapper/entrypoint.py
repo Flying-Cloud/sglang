@@ -34,6 +34,9 @@ if ENABLE_JIT_DEEPGEMM:
         from deep_gemm import (
             m_grouped_gemm_fp8_fp8_bf16_nt_masked as _grouped_gemm_nt_f8f8bf16_masked_raw,
         )
+        from deep_gemm import (
+            m_grouped_gemm_fp8_fp8_bf16_nt_masked_v as _grouped_gemm_nt_f8f8bf16_masked_v_raw,
+        )
 
 
 def grouped_gemm_nt_f8f8bf16_masked(
@@ -52,6 +55,29 @@ def grouped_gemm_nt_f8f8bf16_masked(
         expected_m, n, k, num_groups, kernel_type
     ):
         _grouped_gemm_nt_f8f8bf16_masked_raw(
+            lhs,
+            rhs,
+            out,
+            masked_m,
+            expected_m,
+            **({"recipe": recipe} if DEEPGEMM_BLACKWELL else {})
+        )
+def grouped_gemm_nt_f8f8bf16_masked_v(
+    lhs: Tuple[torch.Tensor, torch.Tensor],
+    rhs: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+    recipe=None,
+):
+    num_groups, _, k = lhs[0].shape
+    _, n, _ = rhs[0].shape
+    kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED
+
+    with compile_utils.deep_gemm_execution_hook(
+        expected_m, n, k, num_groups, kernel_type
+    ):
+        _grouped_gemm_nt_f8f8bf16_masked_v_raw(
             lhs,
             rhs,
             out,

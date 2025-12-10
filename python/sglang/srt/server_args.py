@@ -194,7 +194,7 @@ class ServerArgs:
     enable_flashinfer_allreduce_fusion: bool = False
     deepep_mode: Literal["auto", "normal", "low_latency"] = "auto"
     ep_num_redundant_experts: int = 0
-    ep_dispatch_algorithm: Optional[Literal["static", "dynamic", "fake"]] = None
+    ep_dispatch_algorithm: Optional[Literal["static", "dynamic", "fake", "virtual"]] = None
     init_expert_location: str = "trivial"
     enable_eplb: bool = False
     eplb_algorithm: str = "auto"
@@ -309,6 +309,7 @@ class ServerArgs:
     # cpu_pinned
     enable_cpu_pinned: bool = False
     pinned_expert_num: int = 64
+    num_vexpert_buffer: int = 2
 
     def __post_init__(self):
         # Check deprecated arguments
@@ -2084,6 +2085,12 @@ class ServerArgs:
             type=int,
             default=ServerArgs.pinned_expert_num,
             help="Number of pinned experts in EP MoE.",
+        )
+        parser.add_argument(
+            "--num-vexpert-buffer",
+            type=int,
+            default=ServerArgs.num_vexpert_buffer,
+            help="Number of vexpert buffers in EP MoE.",
         )
 
     @classmethod

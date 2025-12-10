@@ -121,6 +121,10 @@ from sglang.srt.utils import (
     use_intel_amx_backend,
 )
 from sglang.srt.moe.expert_host_registry import get_expert_host_registry
+from sglang.srt.distributed.device_communicators.custom_h2d_async_cpy import (
+        CustomH2DAsyncCpy,
+        get_custom_h2dcpy
+)
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
@@ -188,6 +192,7 @@ class DeepseekV2MLP(nn.Module):
         prefix: str = "",
         tp_rank: Optional[int] = None,
         tp_size: Optional[int] = None,
+        layer_id: int = -1,
     ) -> None:
         super().__init__()
         self.tp_size = tp_size
@@ -217,7 +222,42 @@ class DeepseekV2MLP(nn.Module):
                 "Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
-
+        self.h2dcpy = get_custom_h2dcpy()
+        self.cpu_pinned = False
+        self.num_vexpert_buffer = global_server_args_dict["num_vexpert_buffer"]
+        self.local_rank = parallel_state.get_tp_group().local_rank
+        self.rank = parallel_state.get_tp_group().rank
+        self.layer_id = layer_id
+        self.is_first_dense = False if layer_id == -1 else True
+        self.layers_id_pairs = []
+        self.vexpert_valid = 0
+    def set_cpu_pinned(self, cpu_pinned:bool):
+        self.cpu_pinned = cpu_pinned
+    def set_id_pairs(self):
+        from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+        expert_location_metadata = get_global_expert_location_metadata()
+        vexpert_id = expert_location_metadata.vexpert_id.clone() # [layers, num_gpus, num_vexpert_buffer]
+        vexpert_count= expert_location_metadata.vexpert_count.clone() # [layers, num_gpus]
+        vexpert_id = vexpert_id.view(-1,vexpert_id.shape[1] // 8, 8, vexpert_id.shape[2])
+        vexpert_count = vexpert_count.view(-1, vexpert_count.shape[1] // 8, 8)
+        node_id = self.rank // 8
+        layers_id_pairs = [] # len = 29  
+        for layer_id in range(0,vexpert_id.shape[0] - 3,2):
+            start_layer_id = layer_id + 3
+            id_pairs = []
+            for d in range(8):
+                id_pairs_t = [(-1,-1)] * self.num_vexpert_buffer
+                vcount1 = vexpert_count[start_layer_id,node_id,d]
+                vcount2 = vexpert_count[start_layer_id+1,node_id,d]
+                for k in range(vcount1):
+                    id_pairs_t[k] = (start_layer_id,vexpert_id[start_layer_id,node_id,d,k].item())
+                for k in range(vcount2):
+                    id_pairs_t[self.num_vexpert_buffer - vcount2 + k] = (start_layer_id+1,vexpert_id[start_layer_id+1,node_id,d,k].item())
+                id_pairs.extend(id_pairs_t)
+            if self.layer_id == start_layer_id:
+                self.vexpert_valid = vcount1 + vcount2
+            layers_id_pairs.append(id_pairs)
+        self.layers_id_pairs = layers_id_pairs 
     def forward(
         self,
         x,
@@ -227,7 +267,12 @@ class DeepseekV2MLP(nn.Module):
     ):
         if (self.tp_size == 1) and x.shape[0] == 0:
             return x
-
+        # 在layer_id == 0时启用layer_id = 3/4的 asyncpy
+        if self.cpu_pinned and self.layer_id == 0:
+            current_stream = torch.cuda.current_stream()
+            layer_id = 3
+            id_pairs = self.layers_id_pairs[(layer_id-3)//2]
+            self.h2dcpy.start_async_copies(current_stream, layer_id, id_pairs,self.vexpert_valid)
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(
@@ -347,6 +392,8 @@ class DeepseekV2MoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk(),
             force_topk=quant_config is None,
+            rank = parallel_state.get_tp_group().rank,
+            layer_id = self.layer_id
         )
 
         self.shared_experts_is_int8 = False
@@ -394,7 +441,9 @@ class DeepseekV2MoE(nn.Module):
                 )
 
         self.top_k = config.num_experts_per_tok
-
+        self.cpu_pinned = global_server_args_dict.get("enable_cpu_pinned", False)
+        self.num_vexpert_buffer = global_server_args_dict["num_vexpert_buffer"]
+        self.vexpert_num = self.num_vexpert_buffer // 2
         if get_moe_a2a_backend().is_deepep():
             # TODO: we will support tp < ep in the future
             self.ep_size = get_moe_expert_parallel_world_size()
@@ -410,13 +459,20 @@ class DeepseekV2MoE(nn.Module):
                 if self.gate.e_score_correction_bias is not None
                 else None
             )
-
+            num_local_experts = config.n_routed_experts // self.tp_size
+            '''
+            if self.cpu_pinned:
+                self.num_experts = self.num_experts + self.vexpert_num * self.ep_size
+                num_local_experts = config.n_routed_experts // self.tp_size + self.vexpert_num
+            else:
+                num_local_experts = config.n_routed_experts // self.tp_size
+            '''
             self.deepep_dispatcher = MaybeTboDeepEPDispatcher(
                 group=parallel_state.get_tp_group().device_group,
                 router_topk=self.top_k,
                 permute_fusion=True,
                 num_experts=self.num_experts,
-                num_local_experts=config.n_routed_experts // self.tp_size,
+                num_local_experts=num_local_experts,
                 hidden_size=config.hidden_size,
                 params_dtype=config.torch_dtype,
                 deepep_mode=get_deepep_mode(),
@@ -426,6 +482,41 @@ class DeepseekV2MoE(nn.Module):
 
         self._enable_deepep_moe = get_moe_a2a_backend().is_deepep()
 
+        self.h2dcpy = get_custom_h2dcpy()
+        if hasattr(self.deepep_dispatcher._inners[0], "_low_latency_dispatcher"):
+            self.h2dcpy.set_deepep_buffer(self.deepep_dispatcher._inners[0]._low_latency_dispatcher._get_buffer())
+        else:
+            self.h2dcpy.set_deepep_buffer(self.deepep_dispatcher._inners[0]._normal_dispatcher._get_buffer())
+        self.local_rank = parallel_state.get_tp_group().local_rank
+        self.rank = parallel_state.get_tp_group().rank
+        self.vexpert_valid = 0
+    def set_id_pairs(self):
+        from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+        expert_location_metadata = get_global_expert_location_metadata()
+        vexpert_id = expert_location_metadata.vexpert_id.clone() # [layers, num_gpus, num_vexpert_buffer]
+        vexpert_count= expert_location_metadata.vexpert_count.clone() # [layers, num_gpus]
+        vexpert_id = vexpert_id.view(-1,vexpert_id.shape[1] // 8, 8, vexpert_id.shape[2])
+        vexpert_count = vexpert_count.view(-1, vexpert_count.shape[1] // 8, 8)
+        node_id = self.rank // 8
+        layers_id_pairs = []
+        for layer_id in range(0,vexpert_id.shape[0] - 3,2):
+            start_layer_id = layer_id + 3
+            id_pairs = []
+            for d in range(8):
+                id_pairs_t = [(-1,-1)] * self.num_vexpert_buffer
+                vcount1 = vexpert_count[start_layer_id,node_id,d]
+                vcount2 = vexpert_count[start_layer_id+1,node_id,d]
+                for k in range(vcount1):
+                    id_pairs_t[k] = (start_layer_id,vexpert_id[start_layer_id,node_id,d,k].item())
+                for k in range(vcount2):
+                    id_pairs_t[self.num_vexpert_buffer - vcount2 + k] = (start_layer_id+1,vexpert_id[start_layer_id+1,node_id,d,k].item())
+                id_pairs.extend(id_pairs_t)
+            if self.layer_id == start_layer_id:
+                self.vexpert_valid = vcount1 + vcount2
+            layers_id_pairs.append(id_pairs)
+        self.layers_id_pairs = layers_id_pairs 
+    def set_cpu_pinned(self, cpu_pinned:bool):
+        self.cpu_pinned = cpu_pinned
     def get_moe_weights(self):
         return [
             x.data
@@ -608,6 +699,7 @@ class DeepseekV2MoE(nn.Module):
                 num_token_non_padded=forward_batch.num_token_non_padded,
                 expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
                     layer_id=self.layer_id,
+                    enable_virtual=self.cpu_pinned
                 ),
             )
         else:
@@ -669,6 +761,7 @@ class DeepseekV2MoE(nn.Module):
                     num_token_non_padded=state.forward_batch.num_token_non_padded,
                     expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
                         layer_id=self.layer_id,
+                        enable_virtual=self.cpu_pinned
                     ),
                 )
         else:
@@ -733,6 +826,28 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states *= self.routed_scaling_factor
 
         state.hidden_states_mlp_output = final_hidden_states
+
+    def op_async_copy_a(self, state):
+        # Layer_id =3, start transfer for layer 5,6
+        # layer_id =5, start transfer for layer 7,9
+        if self.cpu_pinned:
+            current_layer_id = self.layer_id
+            if (current_layer_id-3) % 2 == 0 and current_layer_id < 58 and self.local_rank == 0:
+                # layer_id = 59, do not use transfer
+                current_stream = torch.cuda.current_stream()
+                layer_id = current_layer_id + 2
+                id_pairs = self.layers_id_pairs[(layer_id-3)//2]
+                # id_pairs
+                self.h2dcpy.start_async_copies(current_stream,layer_id, id_pairs, self.vexpert_valid)    
+    def op_async_copy_b(self, state):
+        # Layer_id=5, sync
+        # ...
+        # Layer_id=60,sync
+        if self.cpu_pinned:
+            current_layer_id = self.layer_id
+            current_stream = torch.cuda.current_stream()
+            if (current_layer_id-3) % 2 == 0:
+                self.h2dcpy.ensure_copy_done(current_stream, current_layer_id)
 
 
 def yarn_get_mscale(scale: float = 1, mscale: float = 1) -> float:
@@ -1819,6 +1934,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 prefix=add_prefix("mlp", prefix),
                 tp_rank=mlp_tp_rank,
                 tp_size=mlp_tp_size,
+                layer_id = self.layer_id
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -2021,10 +2137,13 @@ class DeepseekV2Model(nn.Module):
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer(return_tuple=True)
+        
+        self.cpu_pinned = global_server_args_dict.get("enable_cpu_pinned", False)
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
-
+    def set_cpu_pinned(self, cpu_pinned: bool):
+        self.cpu_pinned = cpu_pinned
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -2082,6 +2201,7 @@ class DeepseekV2Model(nn.Module):
                     normal_end_layer - 1
                 ].layer_scatter_modes.layer_output_mode,
                 zero_allocator=zero_allocator,
+                cpu_pinned=self.cpu_pinned,
             )
 
         if not self.pp_group.is_last_rank:
@@ -2717,50 +2837,13 @@ class DeepseekV2ForCausalLM(nn.Module):
                 future.result()
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)  
-        '''      
-        # After weights are loaded and processed, connect to all pinned memory
-        # Step3: Other rank pinned shared Memory
-        if cpu_pinned:
-            registry = get_expert_host_registry()
-            for layer_id in range(self.model.start_layer, self.model.end_layer // 4):
-                layer = self.model.layers[layer_id]
-                #if layer_id <= 21:
-                #    continue
-                if not isinstance(layer.mlp, DeepseekV2MoE):
-                    continue
-                experts_module = layer.mlp.experts
-                # Collect expert parameters tensors in a stable order
-                param_tensors = [
-                    p.data for name, p in experts_module.named_parameters() if name not in ["correction_bias"]
-                ]
-                src_w13 = param_tensors[0][0]
-                src_w2  = param_tensors[1][0]
-                for expert_id in range(layer.config.n_routed_experts):
-                    registry.ensure_pinned_copies(
-                        layer_id = layer_id,
-                        expert_idx = expert_id,
-                        param_idx = 0,
-                        src = src_w13
-                    )
-                    registry.ensure_pinned_copies(
-                        layer_id = layer_id,
-                        expert_idx = expert_id,
-                        param_idx = 1,
-                        src = src_w2
-                    )
-                    #if layer_id == 10 and expert_id == 10:
-                    #    key = (layer_id, expert_id, 0)
-                    #    logger.info(f"w13 slice pinned: {registry._store[key][0][100,:32]}")
-                logger.info(f"Layer {layer_id} connect pinned memory")
-            logger.info("Connect Pinned Memory for DeepseekV2 MoE Experts Successfully.")
-            # 打印每个rank上所负责的name
-            # name: w13_weight,w2_weight,w13_weight_scale_inv, w2_weight_scale_inv
-            # w13: [16,4096,7168]
-            # w2 : [16,7168,2048]
-            # w13_weight_scale_inv: [16,32,56]
-            # w2_weight_scale_inv:  [16,56,16]
         '''
-
+        if get_tp_group().local_rank == 0:
+            registry = get_expert_host_registry()
+            t0 = registry.get_pinned_tensor(10,10,0,0)
+            offs = t0.shape[0] // 2
+            logging.info(f"pinned w13: {t0[offs + 10,:32]}")
+        '''
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
 

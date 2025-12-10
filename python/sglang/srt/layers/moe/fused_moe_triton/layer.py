@@ -53,8 +53,8 @@ if is_flashinfer_available():
     )
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.moe.expert_host_registry import get_expert_host_registry
-
-
+import json
+from pathlib import Path
 _is_hip = is_hip()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -215,6 +215,46 @@ class FusedMoE(torch.nn.Module):
             and self.use_flashinfer_mxfp4_moe
         ):
             hidden_size = round_up(hidden_size, 256)
+        self.cpu_pinned = global_server_args_dict.get("enable_cpu_pinned", False)
+        self.pinned_expert_num = global_server_args_dict.get("pinned_expert_num", 32)
+        '''
+        if self.cpu_pinned:
+            cpu_expert_per_rank = self.pinned_expert_num // get_moe_expert_parallel_world_size()
+            self.cpu_expert_map = []
+            data = global_server_args_dict.get("init_expert_location", "trivial")
+            if data == "trivial":
+                data_dict = {'logical_count': torch.ones((1,61,self.num_experts), dtype=torch.long)}
+            elif data.endswith(".pt"):
+                data_dict = torch.load(data, weights_only=True)
+            elif data.endswith(".json"):
+                data_dict = json.loads(Path(data).read_text())
+            else:
+                data_dict = json.loads(data)
+            logical_count = data_dict["logical_count"].sum(dim=0).cpu()
+            expert_location_metadata = get_global_expert_location_metadata()
+            # Get Current Layer and Current Rank, expert_id
+            # Logical: self.moe_ep_rankm* self.num_local_experts : (self.moe_ep_rank + 1) * self.num_local_experts
+            for r in range(get_moe_expert_parallel_world_size()):
+                current_expert_ids = expert_location_metadata.logical_to_rank_dispatch_physical_map \
+                                [self.layer_id] \
+                                [r * self.num_local_experts : (r + 1) * self.num_local_experts].cpu()
+                # keys:
+                # physical_to_logical_map/physical_to_logical_map_cpu: which experts on current rank
+                # logical_to_all_physical_map,logical_to_rank_dispatch_physical_map
+                # layers, num_experts
+
+                # according to logical_count, get cpu expert map
+                # default at sorted
+                expert_count = logical_count[self.layer_id][current_expert_ids]
+                t_ids = torch.sort(expert_count,descending = True).indices
+                max_expert_id= current_expert_ids[t_ids][:cpu_expert_per_rank]
+                self.cpu_expert_map.extend(max_expert_id.tolist())
+            self.cpu_expert_map = torch.tensor(self.cpu_expert_map)
+            #self.cpu_expert_map = torch.arange(0,32,dtype=torch.int32)
+            #logging.info(f"Layer {self.layer_id} init cpu expert {self.cpu_expert_map}")
+        '''
+        #self.cpu_expert_map = torch.arange(0,self.pinned_expert_num, dtype=torch.int32)
+        self.set_pinned_expert()
         self.quant_method.create_weights(
             layer=self,
             num_experts=self.num_local_experts,
@@ -223,6 +263,7 @@ class FusedMoE(torch.nn.Module):
             intermediate_size=self.intermediate_size_per_partition,
             intermediate_size_per_partition=self.intermediate_size_per_partition,
             params_dtype=params_dtype,
+            cpu_pinned=self.cpu_pinned,
             weight_loader=(
                 self.weight_loader
                 if not use_weight_loader_fused
@@ -230,9 +271,6 @@ class FusedMoE(torch.nn.Module):
             ),
             with_bias=with_bias,
         )
-        self.cpu_pinned = global_server_args_dict.get("enable_cpu_pinned", False)
-        self.pinned_expert_num = global_server_args_dict.get("pinnede_expert_num", 64)
-        self.cpu_expert_map = torch.arange(self.pinned_expert_num, dtype=torch.int32)
         if hasattr(self, "w13_weight_scale_inv") and self.cpu_pinned:
             #logger.info("Init Global weight scale inv")
             self.global_w13_weight_scale_inv = torch.ones(num_experts,
@@ -243,7 +281,13 @@ class FusedMoE(torch.nn.Module):
                                             self.w2_weight_scale_inv.shape[1],
                                             self.w2_weight_scale_inv.shape[2],
                                             dtype = self.w2_weight_scale_inv.dtype)
-
+    def set_pinned_expert(self):
+        if self.cpu_pinned:
+            expert_location_metadata = get_global_expert_location_metadata()
+            pinned_map = expert_location_metadata.logical_to_all_pinned_map_cpu
+            self.cpu_expert_map = pinned_map[self.layer_id]
+    def set_cpu_pinned(self, cpu_pinned:bool):
+        self.cpu_pinned = cpu_pinned
     def _load_per_tensor_weight_scale(
         self,
         shard_id: str,
@@ -388,17 +432,25 @@ class FusedMoE(torch.nn.Module):
             expert_data = expert_data.narrow(shard_dim, start, shard_size)
         if expert_id != -1:
             expert_data.copy_(loaded_weight)
-        if is_scale is None:
+        # rank0负责初始化pinned memory
+        if is_scale is None and get_tp_group().local_rank == 0:
             if global_expert_id is not None and layer_id is not None and global_expert_id in self.cpu_expert_map:
                 registry = get_expert_host_registry()
                 param_idx = 0 if shard_id == 'w1' else 1
-                numa_node = 0 if (get_tp_group().local_rank <= 3) else 1
+                #numa_node = 0 if (get_tp_group().local_rank <= 3) else 1
                 registry.init_pinned_copies(
                     layer_id = layer_id,
                     expert_idx = global_expert_id,
                     param_idx = param_idx,
-                    src = expert_data,
-                    numa_node = numa_node
+                    src = loaded_weight,
+                    numa_node = 0
+                )
+                registry.init_pinned_copies(
+                    layer_id = layer_id,
+                    expert_idx = global_expert_id,
+                    param_idx = param_idx,
+                    src = loaded_weight,
+                    numa_node = 1
                 )
         if is_scale is True and global_expert_id is not None:
             offs = self.global_w13_weight_scale_inv.shape[1] // 2
@@ -480,16 +532,23 @@ class FusedMoE(torch.nn.Module):
         # w2, down_proj: Load into only logical weight of w2.
         if expert_id != -1:
             expert_data.copy_(loaded_weight)
-        if is_scale is None:
+        if is_scale is None and get_tp_group().local_rank == 0:
             if global_expert_id is not None and layer_id is not None and global_expert_id in self.cpu_expert_map:
                 registry = get_expert_host_registry()
-                numa_node = 0 if (get_tp_group().local_rank <= 3) else 1
+                #numa_node = 0 if (get_tp_group().local_rank <= 3) else 1
                 registry.init_pinned_copies(
                     layer_id = layer_id,
                     expert_idx = global_expert_id,
                     param_idx = 2,
                     src = expert_data,
-                    numa_node = numa_node
+                    numa_node = 0
+                )
+                registry.init_pinned_copies(
+                    layer_id = layer_id,
+                    expert_idx = global_expert_id,
+                    param_idx = 2,
+                    src = expert_data,
+                    numa_node = 1
                 )
         if is_scale is True and global_expert_id is not None:
             self.global_w2_weight_scale_inv[global_expert_id].copy_(expert_data)
@@ -577,7 +636,15 @@ class FusedMoE(torch.nn.Module):
                     self.layer_id, expert_id
                 )
             )
-
+        '''
+        if cpu_pinned:
+            is_virtual = (
+                global_expert_location_metadata.logical_to_all_pinned(
+                    self.layer_id, expert_id
+                )
+            )
+            physical_expert_ids = [-1] if is_virtual else physical_expert_ids
+        '''
         for physical_expert_id in physical_expert_ids:
             self._weight_loader_physical(
                 param=param,
@@ -599,9 +666,12 @@ class FusedMoE(torch.nn.Module):
     ) -> None:
         global_expert_id = expert_id if cpu_pinned else None
         layer_id = get_layer_id(weight_name) if cpu_pinned else None
-        expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
+        if cpu_pinned and expert_id == -1:
+            pass
+        else:
+            expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
         if expert_id == -1:
-            # Fake
+            # Fake weight load, only pinned expert weight on cpu
             self._weight_loader_pinned(
                 param=param,
                 loaded_weight=loaded_weight,

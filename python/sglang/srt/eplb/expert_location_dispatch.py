@@ -31,16 +31,44 @@ class ExpertLocationDispatchInfo:
     # (num_logical_experts,)
     partial_logical_to_all_physical_map_num_valid: torch.Tensor
     num_physical_experts: int
+    # (num_logical_experts, num_nodes, X)
+    partial_logical_to_all_physical_map_nodes: torch.Tensor
+    # (num_logical_experts, num_nodes)
+    partial_logical_to_all_physical_map_nodes_num_valid: torch.Tensor
+    enable_virtual: bool = False
 
     @classmethod
-    def init_new(cls, layer_id: int):
+    def init_new(cls, layer_id: int, enable_virtual: bool = False):
         ep_dispatch_algorithm = global_server_args_dict["ep_dispatch_algorithm"]
         expert_location_metadata = get_global_expert_location_metadata()
         assert expert_location_metadata is not None
 
         if ep_dispatch_algorithm is None:
             return None
-
+        if ep_dispatch_algorithm == "virtual":
+            return cls(
+                ep_dispatch_algorithm=ep_dispatch_algorithm,
+                partial_logical_to_rank_dispatch_physical_map=(
+                    expert_location_metadata.logical_to_rank_dispatch_physical_map[
+                    layer_id, :
+                ] 
+                if expert_location_metadata.logical_to_rank_dispatch_physical_map
+                is not None
+                else None
+                ),
+                partial_logical_to_all_physical_map=expert_location_metadata.logical_to_all_physical_map_with_null[
+                    layer_id, :
+                ],
+                partial_logical_to_all_physical_map_num_valid=None, # useless
+                partial_logical_to_all_physical_map_nodes=expert_location_metadata.logical_to_all_physical_plus_virtual_map_nodes[
+                    layer_id, :
+                ],
+                partial_logical_to_all_physical_map_nodes_num_valid=expert_location_metadata.logical_to_all_physical_plus_virtual_map_nodes_num_valid[
+                    layer_id, :
+                ],
+                num_physical_experts=expert_location_metadata.num_physical_experts + (global_server_args_dict["num_vexpert_buffer"] // 2),
+                enable_virtual=enable_virtual,
+            )
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
             partial_logical_to_rank_dispatch_physical_map=(
@@ -57,7 +85,10 @@ class ExpertLocationDispatchInfo:
             partial_logical_to_all_physical_map_num_valid=expert_location_metadata.logical_to_all_physical_map_num_valid[
                 layer_id, :
             ],
+            partial_logical_to_all_physical_map_nodes= None,
+            partial_logical_to_all_physical_map_nodes_num_valid= None,
             num_physical_experts=expert_location_metadata.num_physical_experts,
+            enable_virtual=False,
         )
 
 
@@ -74,11 +105,12 @@ def transform_select_experts_inputs(
 
 
 def topk_ids_logical_to_physical(
-    topk_ids: torch.Tensor, info: Optional[ExpertLocationDispatchInfo]
+    topk_ids: torch.Tensor, info: Optional[ExpertLocationDispatchInfo], node: int = -1, layer_id: int = -1
 ) -> torch.Tensor:
     if info is None:
         return topk_ids
-
+    if info.ep_dispatch_algorithm == "virtual":
+        return _topk_ids_logical_to_physical_virtual(topk_ids, info, node)
     if info.ep_dispatch_algorithm == "static":
         return _topk_ids_logical_to_physical_static(topk_ids, info)
     if info.ep_dispatch_algorithm in ["dynamic", "fake"]:
@@ -106,4 +138,42 @@ def _topk_ids_logical_to_physical_dynamic(
     topk_ids = info.partial_logical_to_all_physical_map[topk_ids, chosen_dispatch_index]
 
     topk_ids = topk_ids.view(topk_ids_original_shape)
+    return topk_ids
+
+def _topk_ids_logical_to_physical_virtual(
+    topk_ids: torch.Tensor, info: Optional[ExpertLocationDispatchInfo], node: int = -1, layer_id: int = -1
+) -> torch.Tensor:
+    # Intra-Node Aware dispatch
+    # 优先选择在当前节点内的逻辑专家
+    # logical_to_all_physical_map: (num_logical_experts, X)
+    # X个副本，同一节点内时用random选择，在不同节点内时用静态dispatch选择
+    # (num_logical_experts, num_nodes, X)
+    # 若没有在num_nodes内的副本，则X用所有副本填充，反之，则只填充在节点内的副本
+    # info.partial_logical_to_all_physical_map_nodes: (num_logical_experts, num_nodes, X)
+    # info.partial_logical_to_all_physical_map_nodes_num_valid: (num_logical_experts, num_nodes)
+    #return info.partial_logical_to_all_physical_map_nodes[topk_ids, node, 0]
+    topk_ids_original_shape = topk_ids.shape
+    device = topk_ids.device
+    topk_ids = topk_ids.flatten()
+    '''
+    assert node != -1
+    chosen_dispatch_index = (
+        torch.randint(0, 65536, topk_ids.shape, dtype=torch.int32, device=device)
+        % info.partial_logical_to_all_physical_map_nodes_num_valid[topk_ids,node]
+    )
+    topk_ids = info.partial_logical_to_all_physical_map_nodes[topk_ids, node, chosen_dispatch_index]
+    topk_ids = topk_ids.view(topk_ids_original_shape)
+    return topk_ids
+    '''
+    if info.enable_virtual:
+        assert node != -1
+        chosen_dispatch_index = (
+            torch.randint(0, 65536, topk_ids.shape, dtype=torch.int32, device=device)
+            % info.partial_logical_to_all_physical_map_nodes_num_valid[topk_ids,node]
+        )
+        topk_ids = info.partial_logical_to_all_physical_map_nodes[topk_ids, node, chosen_dispatch_index]
+        topk_ids = topk_ids.view(topk_ids_original_shape)
+    else:
+        topk_ids = info.partial_logical_to_all_physical_map[topk_ids, 0]
+        topk_ids = topk_ids.view(topk_ids_original_shape)
     return topk_ids

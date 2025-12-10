@@ -100,7 +100,7 @@ FetchContent_Populate(repo-flash-attention)
 # mscclpp
 FetchContent_Declare(
     repo-mscclpp
-    GIT_REPOSITORY https://github.com/microsoft/mscclpp.git
+    GIT_REPOSITORY git@github.com:microsoft/mscclpp.git
     GIT_TAG        51eca89d20f0cfb3764ccd764338d7b22cd486a6
     GIT_SHALLOW    OFF
 )

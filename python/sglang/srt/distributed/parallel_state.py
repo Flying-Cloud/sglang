@@ -38,7 +38,6 @@ from unittest.mock import patch
 import torch
 import torch.distributed
 from torch.distributed import Backend, ProcessGroup
-
 from sglang.srt.utils import (
     direct_register_custom_op,
     get_bool_env_var,
@@ -1366,6 +1365,19 @@ def init_distributed_environment(
         assert (
             _WORLD.world_size == torch.distributed.get_world_size()
         ), "world group already initialized with a different world size"
+    from sglang.srt.distributed.device_communicators.custom_h2d_async_cpy import (
+            CustomH2DAsyncCpy,
+            get_custom_h2dcpy
+    )
+
+    group_idx = rank // 8
+    group_start_idx = group_idx * 8
+    group_end_idx = (group_idx + 1) * 8
+    local_rank_group = [i for i in range(group_start_idx,group_end_idx)]
+    #logger.info(f"local_rank_group:{local_rank_group}")
+    #cpu_group = torch.distributed.new_group(local_rank_group, backend="gloo")
+    #logger.info(f"rank:{rank}, world_size:{torch.distributed.get_world_size()},cpu_group:{cpu_group}")
+    get_custom_h2dcpy(group = _WORLD.cpu_group, device= _WORLD.device, num_devices=8)
 
 
 def initialize_model_parallel(

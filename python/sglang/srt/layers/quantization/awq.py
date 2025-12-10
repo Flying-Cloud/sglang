@@ -45,7 +45,7 @@ if _is_cuda:
         awq_dequantize,
         awq_marlin_moe_repack,
         awq_marlin_repack,
-        fused_marlin_moe,
+        #fused_marlin_moe,
     )
 
 
@@ -752,7 +752,7 @@ class AWQMoEMethod(FusedMoEMethodBase):
         x = x.half()
 
         topk_weights, topk_ids, router_logits = topk_output
-
+        return None
         return fused_marlin_moe(
             x,
             layer.w13_qweight,

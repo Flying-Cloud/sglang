@@ -60,6 +60,12 @@ from sglang.srt.utils import (
     require_mlp_sync,
     require_mlp_tp_gather,
 )
+import time
+from sglang.srt.eplb.expert_distribution import (
+    ExpertDistributionRecorder,
+    get_global_expert_distribution_recorder,
+    set_global_expert_distribution_recorder,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +273,7 @@ class CudaGraphRunner:
 
         # Batch sizes to capture
         self.capture_bs, self.compile_bs = get_batch_sizes_to_capture(model_runner)
+        self.pcie_bs = 64
         rank0_log(f"Capture cuda graph bs {self.capture_bs}")
         self.capture_forward_mode = ForwardMode.DECODE
         self.capture_hidden_mode = CaptureHiddenMode.NULL
@@ -479,6 +486,9 @@ class CudaGraphRunner:
                         capture_range.set_description(
                             f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
                         )
+                    if bs < self.pcie_bs and self.model_runner.enable_cpu_pinned:
+                        # disable PCIe Transfer
+                        self.model_runner.unset_layer_vinfo()
 
                     with patch_model(
                         self.model_runner.model,
@@ -495,7 +505,135 @@ class CudaGraphRunner:
 
                     # Save gemlite cache after each capture
                     save_gemlite_cache()
-
+        if self.model_runner.enable_cpu_pinned:
+            # 默认enable
+            self.model_runner.set_layer_vinfo()      
+            # Test Time For Replay
+            # warmup and recorder
+            # 创建模拟的 ForwardBatch 用于 replay
+            # ForwardBatch 需要以下必需字段：
+            # - forward_mode: 前向传播模式
+            # - batch_size: 批次大小
+            # - input_ids: 输入 token IDs (tensor)
+            # - req_pool_indices: 请求池索引 (tensor)
+            # - seq_lens: 序列长度 (tensor)
+            # - out_cache_loc: KV cache 输出位置 (tensor)
+            # - seq_lens_sum: 序列长度总和 (int)
+            # - positions: 位置信息 (可选，但 expert_distribution_recorder 会用到)
+            mock_bs = bs
+            num_tokens = mock_bs * self.num_tokens_per_bs
+            mock_input_ids = self.input_ids[:num_tokens]
+            mock_req_pool_indices = self.req_pool_indices[:mock_bs]
+            mock_seq_lens = self.seq_lens[:mock_bs]
+            mock_seq_lens[:] = 10240 * 0.1
+            mock_out_cache_loc = self.out_cache_loc[:num_tokens]
+            mock_positions = self.positions[:num_tokens]
+            mock_encoder_lens = None
+            mock_next_token_logits_buffer = self.next_token_logits_buffer[:num_tokens]
+            global_dp_buffer_len = None
+            mock_mrope_positions = self.mrope_positions[:, :mock_bs]
+            spec_info = self.get_spec_info(num_tokens)
+            lora_ids = None
+            mock_forward_batch = ForwardBatch(
+                forward_mode=self.capture_forward_mode,
+                batch_size=mock_bs,
+                input_ids=mock_input_ids,
+                req_pool_indices=mock_req_pool_indices,
+                seq_lens=mock_seq_lens,
+                next_token_logits_buffer=mock_next_token_logits_buffer,
+                orig_seq_lens=mock_seq_lens,
+                req_to_token_pool=self.model_runner.req_to_token_pool,
+                token_to_kv_pool=self.model_runner.token_to_kv_pool,
+                attn_backend=self.model_runner.attn_backend,
+                out_cache_loc=mock_out_cache_loc,
+                seq_lens_sum=mock_seq_lens.sum().item(),
+                encoder_lens=mock_encoder_lens,
+                return_logprob=False,
+                positions=mock_positions,
+                global_num_tokens_gpu=self.global_num_tokens_gpu,
+                global_num_tokens_for_logprob_gpu=self.global_num_tokens_for_logprob_gpu,
+                dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(),
+                global_dp_buffer_len=global_dp_buffer_len,
+                mrope_positions=mock_mrope_positions,
+                spec_algorithm=self.model_runner.spec_algorithm,
+                spec_info=spec_info,
+                capture_hidden_mode=self.capture_hidden_mode,
+                num_token_non_padded=self.num_token_non_padded,
+                global_forward_mode=self.capture_forward_mode,
+                lora_ids=lora_ids,
+            )
+            bs = mock_bs
+            
+            #warmup
+            for _ in range(100):
+                self.graphs[bs].replay()
+            torch.cuda.synchronize()
+            test_iters = 100
+            '''
+            from sglang.srt.eplb.eplb_manager import EPLBManager
+            self.model_runner.eplb_manager = EPLBManager(self.model_runner)
+            itesr = 100
+            for ids in range(itesr):
+                with get_global_expert_distribution_recorder().with_forward_pass(
+                    ids, mock_forward_batch):
+                    self.graphs[bs].replay()
+            #get_global_expert_distribution_recorder().dump_record_with_node()
+            #self.model_runner.eplb_manager.test()
+            '''
+            test_iters = 100
+            t1 = time.perf_counter()
+            for _ in range(test_iters):
+                self.graphs[bs].replay()
+            torch.cuda.synchronize()
+            t2 = time.perf_counter()
+            logger.info(f"Bs:{bs} Replay time: {(t2 - t1) * 1000 / test_iters} ms")
+            
+            # Profile
+            with profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                record_shapes=True,
+            ) as prof:
+                for _ in range(10):
+                    self.graphs[bs].replay()
+                torch.cuda.synchronize()
+            prof_dir = f"/mnt/nvme1n1/wwx/trace"
+            os.makedirs(prof_dir, exist_ok=True)
+            prof.export_chrome_trace(f"{prof_dir}/test_{torch.distributed.get_rank()}_exp.json.gz")
+            '''
+            from sglang.srt.distributed.device_communicators.custom_h2d_async_cpy import get_custom_h2dcpy
+            # 调整VExpert分布
+            from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+            import json
+            with open('/mnt/nvme1n1/wwx/experts/decode_in2000out100.json', 'r', encoding='utf-8') as f:
+                data_dict = json.load(f)
+            simulate_distribution = torch.tensor(data_dict["logical_count"]).cpu() # [61,256]
+            # 将simulate_distribution中每层的top-32个专家的选择次数提高两倍
+            for layer_id in range(61):
+                if layer_id % 2 == 0:
+                    top_experts = simulate_distribution[layer_id].topk(32, dim=-1)[1]
+                    simulate_distribution[layer_id][top_experts] *= 2
+                else:
+                    top_experts = simulate_distribution[layer_id].topk(32, dim=-1)[1]
+                    simulate_distribution[layer_id][top_experts] *= 1
+            simulate_distribution = simulate_distribution.squeeze(0)
+            obj = get_global_expert_location_metadata()
+            obj.update_virtual(logical_count=simulate_distribution.squeeze(0), num_vexpert_per_buffer=self.model_runner.server_args.num_vexpert_buffer, num_gpus=self.model_runner.server_args.ep_size)
+            self.model_runner.set_layer_vinfo()
+            
+            h2d_cpy = get_custom_h2dcpy()
+            h2d_cpy.set_graph(self.graphs[bs])
+            h2d_cpy.memcpy_manager._extract_and_map_nodes()
+            from sglang.srt.eplb.expert_location import get_id_pairs
+            h2d_cpy.memcpy_manager.update_src_ptrs_from_id_pairs(get_id_pairs(torch.distributed.get_rank(), self.model_runner.server_args.num_vexpert_buffer))
+            
+            test_iters = 100
+            t1 = time.perf_counter()
+            for _ in range(test_iters):
+                self.graphs[bs].replay()
+            torch.cuda.synchronize()
+            t2 = time.perf_counter()
+            logger.info(f"Update Bs:{bs} Replay time: {(t2 - t1) * 1000 / test_iters} ms")
+            '''
         if self.enable_profile_cuda_graph:
             log_message = (
                 "Sorted by CUDA Time:\n"
@@ -515,7 +653,7 @@ class CudaGraphRunner:
         return out
 
     def _create_device_graph(self):
-        return torch.cuda.CUDAGraph()
+        return torch.cuda.CUDAGraph(keep_graph=True)
 
     def capture_one_batch_size(self, bs: int, forward: Callable):
         graph = self._create_device_graph()

@@ -110,6 +110,8 @@ GLOBAL_SERVER_ARGS_KEYS = [
     "disaggregation_mode",
     "enable_cpu_pinned",
     "pinned_expert_num",
+    "init_expert_location",
+    "num_vexpert_buffer",
 ]
 
 # Put some global args for easy access

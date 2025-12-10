@@ -57,7 +57,6 @@ except ImportError:
     pass
 logger = logging.getLogger(__name__)
 
-
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
@@ -199,6 +198,8 @@ class TopK(CustomOp):
         routed_scaling_factor: Optional[float] = None,
         apply_routed_scaling_factor_on_output: Optional[bool] = False,
         force_topk: bool = False,
+        rank: int = -1,
+        layer_id: int = -1,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
         # see https://github.com/sgl-project/sglang/pull/4505 for more details
@@ -222,6 +223,24 @@ class TopK(CustomOp):
 
         self.use_triton_kernels = get_moe_runner_backend().is_triton_kernel()
         self.force_topk = force_topk
+        self.rank = rank
+        self.node = rank // 8
+        self.layer_id = layer_id
+        device = torch.device(f"cuda:{rank % 8}")
+        import json
+        with open('/mnt/nvme1n1/wwx/experts/decode_in2000out100.json', 'r', encoding='utf-8') as f:
+            data_dict = json.load(f)
+        simulate_distribution = torch.tensor(data_dict["logical_count"]).cpu() # [61,256]
+        # 将simulate_distribution中每层的top-32个专家的选择次数提高两倍
+        for layer_id in range(61):
+            if layer_id % 2 == 0:
+                top_experts = simulate_distribution[layer_id].topk(32, dim=-1)[1]
+                simulate_distribution[layer_id][top_experts] *= 2
+            else:
+                top_experts = simulate_distribution[layer_id].topk(32, dim=-1)[1]
+                simulate_distribution[layer_id][top_experts] *= 1
+        probability = simulate_distribution / simulate_distribution.sum(dim=-1).unsqueeze(dim=1)
+        self.probability = probability.to(device)[layer_id] if probability is not None else None
 
     def forward_native(
         self,
@@ -275,6 +294,9 @@ class TopK(CustomOp):
                 topk_config=self.topk_config,
                 num_token_non_padded=num_token_non_padded,
                 expert_location_dispatch_info=expert_location_dispatch_info,
+                node = self.node,
+                layer_id = self.layer_id,
+                probability=self.probability
             )
 
     def forward_cpu(
@@ -402,6 +424,7 @@ def fused_topk(
     renormalize: bool,
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+    node: int = 0,
 ):
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
 
@@ -419,7 +442,7 @@ def fused_topk(
         renormalize,
     )
 
-    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info, node)
     _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     return topk_weights, topk_ids
 
@@ -438,6 +461,7 @@ def grouped_topk_gpu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
+    node: int = 0,
 ):
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
 
@@ -489,7 +513,7 @@ def grouped_topk_gpu(
             topk_weights *= routed_scaling_factor
 
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
-    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info, node)
     _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     return topk_weights, topk_ids
 
@@ -591,6 +615,7 @@ def biased_grouped_topk_impl(
             topk_weights *= routed_scaling_factor
 
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+    # Need to Revise
     topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
     _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     return topk_weights, topk_ids
@@ -612,9 +637,9 @@ def _mask_topk_ids_padded_region(
 
 @torch.compile(dynamic=True, backend=get_compiler_backend())
 def _biased_grouped_topk_postprocess(
-    topk_ids, expert_location_dispatch_info, num_token_non_padded
+    topk_ids, expert_location_dispatch_info, num_token_non_padded, node: int = -1, layer_id: int = -1
 ):
-    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info)
+    topk_ids = topk_ids_logical_to_physical(topk_ids, expert_location_dispatch_info, node,layer_id)
     _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
     return topk_ids
 
@@ -632,6 +657,9 @@ def biased_grouped_topk_gpu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
+    node: int = -1,
+    layer_id: int = -1,
+    probability: Optional[torch.Tensor] = None,
 ):
     assert (
         routed_scaling_factor is not None
@@ -643,6 +671,7 @@ def biased_grouped_topk_gpu(
         <= 32  # moe_fused_gate kernel ensure that num_experts/num_expert_group does not exceed MAX_VPT=32 now. And when kernel can handle MAX_VPT > 32, we can remove this assertion.
         and is_power_of_two(correction_bias.shape[0])
     ):
+        
         topk_weights, topk_ids = moe_fused_gate(
             gating_output.to(dtype=torch.float32),
             correction_bias,
@@ -653,12 +682,27 @@ def biased_grouped_topk_gpu(
             routed_scaling_factor,
             apply_routed_scaling_factor_on_output,
         )
+        
+        '''
+        bs = hidden_states.shape[0]
+        #生成随机分布概率
+        #rand_prob = torch.rand(probability.shape[1],device=gating_output.device)
+        #prob = rand_prob.repeat(bs,1)
+        
+        #prob = probability[layer_id].repeat(bs,1)
+        prob = probability.repeat(bs,1)
+        topk_ids = torch.empty((bs, topk), dtype=torch.int64, device=gating_output.device)
+        torch.multinomial(prob, num_samples=topk, replacement=False, out=topk_ids)
+        topk_ids = topk_ids.to(torch.int32)
+        topk_weights = torch.ones((bs, topk), dtype=torch.float32, device=gating_output.device)
+        '''
+        
         # TODO merge into kernel
         if (expert_location_dispatch_info is not None) or (
             num_token_non_padded is not None
         ):
             topk_ids = _biased_grouped_topk_postprocess(
-                topk_ids, expert_location_dispatch_info, num_token_non_padded
+                topk_ids, expert_location_dispatch_info, num_token_non_padded, node = node, layer_id = layer_id
             )
         return topk_weights, topk_ids
     elif _use_aiter:
@@ -747,6 +791,9 @@ def select_experts(
     *,
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+    node: int = -1,
+    layer_id: int = -1,
+    probability: Optional[torch.Tensor] = None,
 ) -> StandardTopKOutput:
 
     top_k = topk_config.top_k
@@ -803,6 +850,9 @@ def select_experts(
                 num_token_non_padded=num_token_non_padded,
                 expert_location_dispatch_info=expert_location_dispatch_info,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                node = node,
+                layer_id=layer_id,
+                probability=probability
             )
     elif torch_native and custom_routing_function is None:
         assert (

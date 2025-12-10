@@ -129,7 +129,9 @@ from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
     FlattenedTensorMetadata,
 )
-
+from sglang.srt.models.deepseek_v2 import DeepseekV2MoE, DeepseekV2MLP, DeepseekV2Model
+from sglang.srt.layers.moe.ep_moe.layer import EPMoE
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -207,6 +209,8 @@ class ModelRunner:
         self.use_mla_backend = self.model_config.attention_arch == AttentionArch.MLA
         self.attention_chunk_size = model_config.attention_chunk_size
         self.forward_pass_id = 0
+
+        self.enable_cpu_pinned = server_args.enable_cpu_pinned
 
         # Apply the rank zero filter to logger
         if not any(isinstance(f, RankZeroFilter) for f in logger.filters):
@@ -1615,6 +1619,8 @@ class ModelRunner:
 
         tic = time.perf_counter()
         before_mem = get_available_gpu_memory(self.device, self.gpu_id)
+        if self.enable_cpu_pinned:
+            self.set_layer_vinfo()
         logger.info(
             f"Capture cuda graph begin. This can take up to several minutes. avail mem={before_mem:.2f} GB"
         )
@@ -1651,7 +1657,34 @@ class ModelRunner:
             self.local_omp_cpuid = cpu_ids_by_node[self.tp_rank]
         else:
             self.local_omp_cpuid = omp_cpuids.split("|")[self.tp_rank]
-
+    def set_layer_vinfo(self):
+        # 遍历self.model中的所有module
+        for name, module in self.model.named_modules():
+            if isinstance(module, DeepseekV2Model):
+                module.set_cpu_pinned(True)
+            if isinstance(module, DeepseekV2MoE):
+                module.set_cpu_pinned(True)
+                module.set_id_pairs()
+            if isinstance(module, DeepseekV2MLP) and module.is_first_dense:
+                module.set_cpu_pinned(True)
+                module.set_id_pairs()
+            if isinstance(module, EPMoE):
+                module.set_cpu_pinned(True)
+                module.set_scale_from_global()
+            if isinstance(module, FusedMoE):
+                module.set_cpu_pinned(True)
+                module.set_pinned_expert()
+    def unset_layer_vinfo(self):
+        # Disable PCIe Transfer
+        for name, module in self.model.named_modules():
+            if isinstance(module, DeepseekV2Model):
+                # TBO unset
+                module.set_cpu_pinned(False)
+            if isinstance(module, DeepseekV2MoE):
+                # init_new unset
+                module.set_cpu_pinned(False)
+            if isinstance(module, DeepseekV2MLP) and module.is_first_dense:
+                module.set_cpu_pinned(False)
     def apply_torch_tp(self):
         logger.info(f"Enabling torch tensor parallelism on {self.tp_size} devices.")
         from sglang.srt.model_parallel import tensor_parallel
@@ -1759,6 +1792,10 @@ class ModelRunner:
 
         if self.eplb_manager is not None:
             self.eplb_manager.on_forward_pass_end()
+            if self.enable_cpu_pinned:
+                # Update CPU Map
+                # Need to Async
+                pass
 
         return output
 

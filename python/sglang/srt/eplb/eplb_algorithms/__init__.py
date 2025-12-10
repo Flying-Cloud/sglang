@@ -14,6 +14,52 @@ class EplbAlgorithm(Enum):
     # TODO may have more algorithm later
 
 
+def rebalance_experts_virtual(
+    tokens_per_expert: torch.Tensor,
+    num_vexpert_per_buffer: int,
+    num_replicas: int,
+    num_gpus: int,
+    logical_to_pinned_map: torch.Tensor, # [layers, num_pinned_experts]
+    physical_to_logical_map_non_pinned: torch.Tensor, # [layers, num_logical_experts]
+    logical_to_physical_map_non_pinned: torch.Tensor, 
+    expert_count_non_pinned: torch.Tensor,
+):
+    return deepseek.rebalance_virtual_experts(
+        weight=tokens_per_expert.sum(dim=0),
+        num_vexpert_per_buffer=num_vexpert_per_buffer,
+        num_replicas=num_replicas,
+        num_gpus=num_gpus,
+        logical_to_pinned_map=logical_to_pinned_map,
+        physical_to_logical_map_non_pinned=physical_to_logical_map_non_pinned,
+        logical_to_physical_map_non_pinned=logical_to_physical_map_non_pinned,
+        expert_count_non_pinned=expert_count_non_pinned,
+    )
+
+def rebalance_experts_virtual_v1(
+    tokens_per_expert: torch.Tensor,
+    num_vexpert_per_buffer: int,
+    num_replicas: int,
+    num_gpus: int,
+    logical_to_pinned_map: torch.Tensor, # [layers, num_pinned_experts]
+    physical_to_logical_map_non_pinned: torch.Tensor, # [layers, num_logical_experts]
+    logical_to_physical_map_non_pinned: torch.Tensor, 
+    expert_count_non_pinned: torch.Tensor,
+    logical_node_count: torch.Tensor, # [num_nodes, num_layers, num_logical_experts]
+    rank_ratio: torch.Tensor, # [num_layers,num_gpus]
+):
+    return deepseek.rebalance_virtual_experts_v1(
+        weight=tokens_per_expert.sum(dim=0),
+        num_vexpert_per_buffer=num_vexpert_per_buffer,
+        num_replicas=num_replicas,
+        num_gpus=num_gpus,
+        logical_to_pinned_map=logical_to_pinned_map,
+        physical_to_logical_map_non_pinned=physical_to_logical_map_non_pinned,
+        logical_to_physical_map_non_pinned=logical_to_physical_map_non_pinned,
+        expert_count_non_pinned=expert_count_non_pinned,
+        logical_node_count=logical_node_count,
+        rank_ratio=rank_ratio,
+    )
+
 def rebalance_experts(
     tokens_per_expert: torch.Tensor,
     num_physical_experts: int,

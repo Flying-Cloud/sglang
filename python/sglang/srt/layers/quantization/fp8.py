@@ -528,6 +528,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         hidden_size: int,
         intermediate_size: int,
         params_dtype: torch.dtype,
+        cpu_pinned: bool = False,
         **extra_weight_attrs,
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
@@ -556,7 +557,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         f"{intermediate_size} is not divisible by "
                         f"weight quantization block_k = {block_k}."
                     )
-
         # WEIGHTS
         if _is_hip and _use_hip_int4:
             # INT4 MoE weight - INT32 packed

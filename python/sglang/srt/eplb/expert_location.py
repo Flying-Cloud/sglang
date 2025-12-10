@@ -16,7 +16,7 @@ import logging
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed
@@ -39,7 +39,19 @@ class ExpertLocationMetadata:
     logical_to_all_physical_map_num_valid: torch.Tensor  # (layers, num_logical_experts)
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
-
+    cpu_pinned: bool = False
+    logical_to_all_pinned_map: torch.Tensor = None # (layers, pinned_expert_num)
+    logical_to_all_pinned_map_cpu: torch.Tensor = None
+    logical_to_all_physical_plus_virtual_map: torch.Tensor = None
+    logical_to_all_physical_plus_virtual_map_cpu: torch.Tensor = None
+    logical_to_all_physical_plus_virtual_map_num_valid: torch.Tensor = None
+    physical_to_logical_plus_virtual_map: torch.Tensor = None
+    vexpert_id: torch.Tensor = None # (layers, num_gpus, num_vexpert_per_buffer)
+    vexpert_count: torch.Tensor = None # (layers, num_gpus)
+    logical_to_all_physical_plus_virtual_map_nodes: torch.Tensor = None # (layers, num_logical_experts, num_nodes, X)
+    logical_to_all_physical_plus_virtual_map_nodes_num_valid: torch.Tensor = None # (layers, num_logical_experts, num_nodes)
+    logical_to_all_physical_map_with_null: torch.Tensor = None # (layers, num_logical_experts, X)
+    logical_to_all_physical_map_with_null_num_valid: torch.Tensor = None # (layers, num_logical_experts)
     # -------------------------------- properties ------------------------------------
 
     @property
@@ -48,6 +60,8 @@ class ExpertLocationMetadata:
 
     @property
     def num_physical_experts(self) -> int:
+        if self.cpu_pinned:
+            return self.physical_to_logical_map.shape[1] + self.vexpert_id.shape[2] * self.ep_size // 2
         return self.physical_to_logical_map.shape[1]
 
     @property
@@ -282,7 +296,301 @@ class ExpertLocationMetadata:
             if physical_expert_id != -1
         ]
 
+    # -------------------------------- virtual ------------------------------------
+    def init_virtual(
+        self, server_args: ServerArgs, model_config: ModelConfig, logical_count: torch.Tensor,
+    ):
+        if not isinstance(logical_count, torch.Tensor):
+            logical_count = torch.tensor(logical_count)
+        if len(logical_count.shape) == 2:
+            logical_count = logical_count.unsqueeze(0)
+        logical_count = logical_count.to(server_args.device)
+        logical_count = logical_count.sum(dim=0).cpu()
+        layers = self.logical_to_all_physical_map.shape[0]
+        num_logical_experts = self.logical_to_all_physical_map.shape[1]
+        pinned_expert_num = server_args.pinned_expert_num
+        
+        logical_to_all_pinned_map = torch.zeros((layers, pinned_expert_num), dtype=torch.long, device=server_args.device)
+        '''
+        # 在现有的专家中，选出pinned_expert_num个专家存储于锁页内存之中
+        # 现有的逻辑是，每个rank上把最高的几个pinned住，TODO，有待优化
+        for layer_id in range(layers):
+            cpu_expert_map = []
+            for r in range(torch.distributed.get_world_size()):
+                num_local_experts = num_logical_experts // torch.distributed.get_world_size()
+                cpu_expert_per_rank = pinned_expert_num // torch.distributed.get_world_size()
+                # Rank R上的专家id
+                current_expert_ids = self.physical_to_logical_map_cpu \
+                                [layer_id] \
+                                [r * num_local_experts : (r + 1) * num_local_experts].cpu()
+                expert_count = logical_count[layer_id][current_expert_ids]
+                t_ids = torch.sort(expert_count,descending = True).indices
+                max_expert_id= current_expert_ids[t_ids][:cpu_expert_per_rank]
+                cpu_expert_map.extend(max_expert_id.tolist())
+            cpu_expert_map = torch.tensor(cpu_expert_map)
+            # test
+            # cpu_expert_map = torch.arange(0,32,dtype=torch.int32)
+            logical_to_all_pinned_map[layer_id, :] = cpu_expert_map
+        '''
+        for layer_id in range(layers):
+            # logical_count中最大的前pinned_expert_num个
+            top_experts = logical_count[layer_id].topk(pinned_expert_num, dim=-1)[1]
+            logical_to_all_pinned_map[layer_id, :] = top_experts
 
+        self.logical_to_all_pinned_map = logical_to_all_pinned_map
+        self.logical_to_all_pinned_map_cpu = logical_to_all_pinned_map.cpu()
+        
+            
+    def logical_to_all_pinned(
+        self, layer_id: int, logical_expert_id: int
+    ) -> List[int]:
+        expert_ids = self.logical_to_all_pinned_map[layer_id]
+        return True if logical_expert_id in expert_ids else False
+    
+    def compute_virtual(
+        self,
+        logical_count: torch.Tensor,
+        num_vexpert_per_buffer: int,
+        num_gpus: int
+    ):
+        if not isinstance(logical_count, torch.Tensor):
+            logical_count = torch.tensor(logical_count)
+        if len(logical_count.shape) == 2:
+            logical_count = logical_count.unsqueeze(0)
+        logical_count = logical_count.cpu()
+        num_replicas = self.logical_to_all_physical_map.shape[1] + num_vexpert_per_buffer * num_gpus
+        phy2log, log2phy, logcnt, vexpert_id, vexpert_count, log2phy_nodes, logcnt_nodes, log2phy_null= eplb_algorithms.rebalance_experts_virtual(
+            tokens_per_expert=logical_count,
+            num_vexpert_per_buffer=num_vexpert_per_buffer,
+            num_replicas=num_replicas,
+            num_gpus=num_gpus,
+            logical_to_pinned_map=self.logical_to_all_pinned_map_cpu,
+            physical_to_logical_map_non_pinned=self.physical_to_logical_map_cpu,
+            logical_to_physical_map_non_pinned=self.logical_to_all_physical_map_cpu,
+            expert_count_non_pinned=self.logical_to_all_physical_map_num_valid,
+        )
+        rank = torch.distributed.get_rank() % 8
+        device = torch.device(f"cuda:{rank}")
+        temp = torch.full((3,log2phy.shape[1],log2phy.shape[2]),-1,dtype=torch.int32,device=device)
+        logical_to_all_physical_plus_virtual_map = torch.cat((temp,log2phy),dim=0).to(device)
+        logical_to_all_physical_plus_virtual_map_cpu = logical_to_all_physical_plus_virtual_map.cpu()
+        temp_num_valid = torch.full((3,logcnt.shape[1]),0,dtype=torch.int32,device=device)
+        logical_to_all_physical_plus_virtual_map_num_valid = torch.cat((temp_num_valid,logcnt),dim=0).to(device)
+        temp = torch.full((3,phy2log.shape[1]),-1,dtype=torch.int32,device=device)
+        physical_to_logical_plus_virtual_map = torch.cat((temp,phy2log),dim=0).to(device)
+        temp_vexpert_id = torch.full((3,vexpert_id.shape[1],vexpert_id.shape[2]),-1,dtype=torch.int32,device=device)
+        vexpert_id = torch.cat((temp_vexpert_id,vexpert_id),dim=0).to(device)
+        temp_vexpert_count = torch.full((3,vexpert_count.shape[1]),0,dtype=torch.int32,device=device)
+        vexpert_count = torch.cat((temp_vexpert_count,vexpert_count),dim=0).to(device)
+        temp_nodes = torch.full((3,log2phy_nodes.shape[1],log2phy_nodes.shape[2],log2phy_nodes.shape[3]),-1,dtype=torch.int32,device=device)
+        logical_to_all_physical_plus_virtual_map_nodes = torch.cat((temp_nodes,log2phy_nodes),dim=0).to(device)
+        temp_num_valid_nodes = torch.full((3,logcnt_nodes.shape[1],logcnt_nodes.shape[2]),0,dtype=torch.int32,device=device)
+        logical_to_all_physical_plus_virtual_map_nodes_num_valid = torch.cat((temp_num_valid_nodes,logcnt_nodes),dim=0).to(device)
+        temp_null = torch.full((3,log2phy_null.shape[1],log2phy_null.shape[2]),-1,dtype=torch.int32,device=device)
+        logical_to_all_physical_map_with_null = torch.cat((temp_null,log2phy_null),dim=0).to(device)
+        return logical_to_all_physical_plus_virtual_map, logical_to_all_physical_plus_virtual_map_cpu, logical_to_all_physical_plus_virtual_map_num_valid, physical_to_logical_plus_virtual_map, vexpert_id, vexpert_count, logical_to_all_physical_plus_virtual_map_nodes, logical_to_all_physical_plus_virtual_map_nodes_num_valid, logical_to_all_physical_map_with_null
+    def update_virtual(
+        self,
+        logical_count: torch.Tensor,
+        num_vexpert_per_buffer: int,
+        num_gpus: int,
+        logical_node_count: Optional[torch.Tensor] = None,
+        rank_ratio: Optional[torch.Tensor] = None,
+    ):
+        if not isinstance(logical_count, torch.Tensor):
+            logical_count = torch.tensor(logical_count)
+        if len(logical_count.shape) == 2:
+            logical_count = logical_count.unsqueeze(0)
+        logical_count = logical_count.cpu()
+        num_replicas = self.logical_to_all_physical_map.shape[1] + num_vexpert_per_buffer * num_gpus
+        if logical_node_count is not None:
+            logical_node_count = logical_node_count.sum(dim=1)[:,3:,:]
+        if rank_ratio is not None:
+            # only for test
+            rank_ratio = rank_ratio[:,:100,3:].mean(dim=1)
+        if logical_node_count is not None and rank_ratio is not None:
+            phy2log, log2phy, logcnt, vexpert_id, vexpert_count, log2phy_nodes, logcnt_nodes= eplb_algorithms.rebalance_experts_virtual_v1(
+                tokens_per_expert=logical_count,
+                num_vexpert_per_buffer=num_vexpert_per_buffer,
+                num_replicas=num_replicas,
+                num_gpus=num_gpus,
+                logical_to_pinned_map=self.logical_to_all_pinned_map_cpu,
+                physical_to_logical_map_non_pinned=self.physical_to_logical_map_cpu,
+                logical_to_physical_map_non_pinned=self.logical_to_all_physical_map_cpu,
+                expert_count_non_pinned=self.logical_to_all_physical_map_num_valid,
+                logical_node_count=logical_node_count,
+                rank_ratio=rank_ratio,
+            )
+        else:
+            phy2log, log2phy, logcnt, vexpert_id, vexpert_count, log2phy_nodes, logcnt_nodes, log2phy_null= eplb_algorithms.rebalance_experts_virtual(
+                tokens_per_expert=logical_count,
+                num_vexpert_per_buffer=num_vexpert_per_buffer,
+                num_replicas=num_replicas,
+                num_gpus=num_gpus,
+                logical_to_pinned_map=self.logical_to_all_pinned_map_cpu,
+                physical_to_logical_map_non_pinned=self.physical_to_logical_map_cpu,
+                logical_to_physical_map_non_pinned=self.logical_to_all_physical_map_cpu,
+                expert_count_non_pinned=self.logical_to_all_physical_map_num_valid,
+            )
+        self.cpu_pinned = True
+        # 3层拼接 - 使用 in-place 操作以支持 CUDA graph capture
+        # 确保新 tensor 在正确的设备上
+        rank = torch.distributed.get_rank() % 8
+        device = torch.device(f"cuda:{rank}")
+        
+        temp = torch.full((3,log2phy.shape[1],log2phy.shape[2]),-1,dtype=torch.int32,device=device)
+        new_logical_to_all_physical_plus_virtual_map = torch.cat((temp,log2phy),dim=0).to(device)
+        if not new_logical_to_all_physical_plus_virtual_map.is_cuda:
+            new_logical_to_all_physical_plus_virtual_map = new_logical_to_all_physical_plus_virtual_map.cuda()
+        
+        if self.logical_to_all_physical_plus_virtual_map is not None and \
+           self.logical_to_all_physical_plus_virtual_map.shape == new_logical_to_all_physical_plus_virtual_map.shape and \
+           self.logical_to_all_physical_plus_virtual_map.device == new_logical_to_all_physical_plus_virtual_map.device:
+            self.logical_to_all_physical_plus_virtual_map.copy_(new_logical_to_all_physical_plus_virtual_map, non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map = new_logical_to_all_physical_plus_virtual_map
+        self.logical_to_all_physical_plus_virtual_map_cpu = self.logical_to_all_physical_plus_virtual_map.cpu()
+        
+        temp_num_valid = torch.full((3,logcnt.shape[1]),0,dtype=torch.int32,device=device)
+        new_logical_to_all_physical_plus_virtual_map_num_valid = torch.cat((temp_num_valid,logcnt),dim=0).to(device)
+        if not new_logical_to_all_physical_plus_virtual_map_num_valid.is_cuda:
+            new_logical_to_all_physical_plus_virtual_map_num_valid = new_logical_to_all_physical_plus_virtual_map_num_valid.cuda()
+        
+        if self.logical_to_all_physical_plus_virtual_map_num_valid is not None and \
+           self.logical_to_all_physical_plus_virtual_map_num_valid.shape == new_logical_to_all_physical_plus_virtual_map_num_valid.shape and \
+           self.logical_to_all_physical_plus_virtual_map_num_valid.device == new_logical_to_all_physical_plus_virtual_map_num_valid.device:
+            self.logical_to_all_physical_plus_virtual_map_num_valid.copy_(new_logical_to_all_physical_plus_virtual_map_num_valid, non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map_num_valid = new_logical_to_all_physical_plus_virtual_map_num_valid
+        
+        temp = torch.full((3,phy2log.shape[1]),-1,dtype=torch.int32,device=device)
+        new_physical_to_logical_plus_virtual_map = torch.cat((temp,phy2log),dim=0).to(device)
+        if not new_physical_to_logical_plus_virtual_map.is_cuda:
+            new_physical_to_logical_plus_virtual_map = new_physical_to_logical_plus_virtual_map.cuda()
+        
+        if self.physical_to_logical_plus_virtual_map is not None and \
+           self.physical_to_logical_plus_virtual_map.shape == new_physical_to_logical_plus_virtual_map.shape and \
+           self.physical_to_logical_plus_virtual_map.device == new_physical_to_logical_plus_virtual_map.device:
+            self.physical_to_logical_plus_virtual_map.copy_(new_physical_to_logical_plus_virtual_map, non_blocking=False)
+        else:
+            self.physical_to_logical_plus_virtual_map = new_physical_to_logical_plus_virtual_map
+        
+        temp_vexpert_id = torch.full((3,vexpert_id.shape[1],vexpert_id.shape[2]),-1,dtype=torch.int32,device=device)
+        new_vexpert_id = torch.cat((temp_vexpert_id,vexpert_id),dim=0).to(device)
+        if not new_vexpert_id.is_cuda:
+            new_vexpert_id = new_vexpert_id.cuda()
+        
+        if self.vexpert_id is not None and \
+           self.vexpert_id.shape == new_vexpert_id.shape and \
+           self.vexpert_id.device == new_vexpert_id.device:
+            self.vexpert_id.copy_(new_vexpert_id, non_blocking=False)
+        else:
+            self.vexpert_id = new_vexpert_id
+        
+        temp_vexpert_count = torch.full((3,vexpert_count.shape[1]),0,dtype=torch.int32,device=device)
+        new_vexpert_count = torch.cat((temp_vexpert_count,vexpert_count),dim=0).to(device)
+        if not new_vexpert_count.is_cuda:
+            new_vexpert_count = new_vexpert_count.cuda()
+        
+        if self.vexpert_count is not None and \
+           self.vexpert_count.shape == new_vexpert_count.shape and \
+           self.vexpert_count.device == new_vexpert_count.device:
+            self.vexpert_count.copy_(new_vexpert_count, non_blocking=False)
+        else:
+            self.vexpert_count = new_vexpert_count
+        
+        temp_nodes = torch.full((3,log2phy_nodes.shape[1],log2phy_nodes.shape[2],log2phy_nodes.shape[3]),-1,dtype=torch.int32,device=device)
+        new_logical_to_all_physical_plus_virtual_map_nodes = torch.cat((temp_nodes,log2phy_nodes),dim=0).to(device)
+        if not new_logical_to_all_physical_plus_virtual_map_nodes.is_cuda:
+            new_logical_to_all_physical_plus_virtual_map_nodes = new_logical_to_all_physical_plus_virtual_map_nodes.cuda()
+        
+        if self.logical_to_all_physical_plus_virtual_map_nodes is not None:
+            self.logical_to_all_physical_plus_virtual_map_nodes.copy_(new_logical_to_all_physical_plus_virtual_map_nodes, non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map_nodes = new_logical_to_all_physical_plus_virtual_map_nodes
+        
+        temp_num_valid_nodes = torch.full((3,logcnt_nodes.shape[1],logcnt_nodes.shape[2]),0,dtype=torch.int32,device=device)
+        new_logical_to_all_physical_plus_virtual_map_nodes_num_valid = torch.cat((temp_num_valid_nodes,logcnt_nodes),dim=0).to(device)
+        if not new_logical_to_all_physical_plus_virtual_map_nodes_num_valid.is_cuda:
+            new_logical_to_all_physical_plus_virtual_map_nodes_num_valid = new_logical_to_all_physical_plus_virtual_map_nodes_num_valid.cuda()
+        
+        if self.logical_to_all_physical_plus_virtual_map_nodes_num_valid is not None:
+            self.logical_to_all_physical_plus_virtual_map_nodes_num_valid.copy_(new_logical_to_all_physical_plus_virtual_map_nodes_num_valid, non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map_nodes_num_valid = new_logical_to_all_physical_plus_virtual_map_nodes_num_valid
+        
+        temp_null = torch.full((3,log2phy_null.shape[1],log2phy_null.shape[2]),-1,dtype=torch.int32,device=device)
+        new_logical_to_all_physical_map_with_null = torch.cat((temp_null,log2phy_null),dim=0).to(device)
+        
+        if self.logical_to_all_physical_map_with_null is not None:
+            self.logical_to_all_physical_map_with_null.copy_(new_logical_to_all_physical_map_with_null, non_blocking=False)
+        else:
+            self.logical_to_all_physical_map_with_null = new_logical_to_all_physical_map_with_null
+    def update_virtual_direct(self,
+        args: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
+        # 使用 in-place 操作以支持 CUDA graph capture
+        # 确保设备一致
+        if self.logical_to_all_physical_plus_virtual_map is not None and \
+           self.logical_to_all_physical_plus_virtual_map.shape == args[0].shape and \
+           self.logical_to_all_physical_plus_virtual_map.device == args[0].device:
+            self.logical_to_all_physical_plus_virtual_map.copy_(args[0], non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map = args[0]
+        
+        if self.logical_to_all_physical_plus_virtual_map_cpu is not None and \
+           self.logical_to_all_physical_plus_virtual_map_cpu.shape == args[1].shape:
+            self.logical_to_all_physical_plus_virtual_map_cpu.copy_(args[1], non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map_cpu = args[1]
+        
+        if self.logical_to_all_physical_plus_virtual_map_num_valid is not None and \
+           self.logical_to_all_physical_plus_virtual_map_num_valid.shape == args[2].shape and \
+           self.logical_to_all_physical_plus_virtual_map_num_valid.device == args[2].device:
+            self.logical_to_all_physical_plus_virtual_map_num_valid.copy_(args[2], non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map_num_valid = args[2]
+        
+        if self.physical_to_logical_plus_virtual_map is not None and \
+           self.physical_to_logical_plus_virtual_map.shape == args[3].shape and \
+           self.physical_to_logical_plus_virtual_map.device == args[3].device:
+            self.physical_to_logical_plus_virtual_map.copy_(args[3], non_blocking=False)
+        else:
+            self.physical_to_logical_plus_virtual_map = args[3]
+        
+        if self.vexpert_id is not None and \
+           self.vexpert_id.shape == args[4].shape and \
+           self.vexpert_id.device == args[4].device:
+            self.vexpert_id.copy_(args[4], non_blocking=False)
+        else:
+            self.vexpert_id = args[4]
+        
+        if self.vexpert_count is not None and \
+           self.vexpert_count.shape == args[5].shape and \
+           self.vexpert_count.device == args[5].device:
+            self.vexpert_count.copy_(args[5], non_blocking=False)
+        else:
+            self.vexpert_count = args[5]
+        
+        if self.logical_to_all_physical_plus_virtual_map_nodes is not None and \
+           self.logical_to_all_physical_plus_virtual_map_nodes.shape == args[6].shape and \
+           self.logical_to_all_physical_plus_virtual_map_nodes.device == args[6].device:
+            self.logical_to_all_physical_plus_virtual_map_nodes.copy_(args[6], non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map_nodes = args[6]
+        
+        if self.logical_to_all_physical_plus_virtual_map_nodes_num_valid is not None and \
+           self.logical_to_all_physical_plus_virtual_map_nodes_num_valid.shape == args[7].shape and \
+           self.logical_to_all_physical_plus_virtual_map_nodes_num_valid.device == args[7].device:
+            self.logical_to_all_physical_plus_virtual_map_nodes_num_valid.copy_(args[7], non_blocking=False)
+        else:
+            self.logical_to_all_physical_plus_virtual_map_nodes_num_valid = args[7]
+        if self.logical_to_all_physical_map_with_null is not None and \
+            self.logical_to_all_physical_map_with_null.shape == args[8].shape and \
+            self.logical_to_all_physical_map_with_null.device == args[8].device:
+            self.logical_to_all_physical_map_with_null.copy_(args[8], non_blocking=False)
+        else:
+            self.logical_to_all_physical_map_with_null = args[8]
 _global_expert_location_metadata: Optional[ExpertLocationMetadata] = None
 
 
@@ -454,10 +762,61 @@ def compute_initial_expert_location_metadata(
         logger.info(
             "init_expert_location from init_by_eplb using ServerArgs.init_expert_location"
         )
-        return ExpertLocationMetadata.init_by_eplb(
-            server_args, model_config, logical_count=data_dict["logical_count"]
+        logical_count = data_dict["logical_count"]
+        # 模拟随机初始分布
+        logical_count = torch.ones_like(logical_count)
+        obj = ExpertLocationMetadata.init_by_eplb(
+            server_args, model_config, logical_count=logical_count
         )
+        #data_dict2 = torch.load("/mnt/nvme1n1/wwx/simulate.pt", weights_only=True)
+        #logical_count = data_dict2["logical_count"]
+        import json
+        with open('/mnt/nvme1n1/wwx/experts/decode_in2000out100.json', 'r', encoding='utf-8') as f:
+            data_dict = json.load(f)
+        logical_count = torch.tensor(data_dict["logical_count"])
+        for layer_id in range(61):
+            if layer_id % 2 == 0:
+                top_experts = logical_count[layer_id].topk(32, dim=-1)[1]
+                logical_count[layer_id][top_experts] *= 2
+            else:
+                top_experts = logical_count[layer_id].topk(32, dim=-1)[1]
+                logical_count[layer_id][top_experts] *= 1
+        logical_count = logical_count.squeeze(0)
+        #obj = ExpertLocationMetadata.init_by_eplb(
+        #    server_args, model_config, logical_count=logical_count
+        #)
+        if server_args.enable_cpu_pinned:
+            obj.init_virtual(server_args, model_config, logical_count=logical_count)
+            # only for test
+            # 模拟随机初始分布
+            logical_count = torch.ones_like(logical_count)
+            obj.update_virtual(logical_count=logical_count, num_vexpert_per_buffer=server_args.num_vexpert_buffer, num_gpus=server_args.ep_size)
+        return obj
     else:
         raise NotImplementedError(
             f"Unknown init_expert_location format ({list(data_dict.keys())=})"
         )
+
+def get_id_pairs(rank, num_vexpert_buffer):
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+    expert_location_metadata = get_global_expert_location_metadata()
+    vexpert_id = expert_location_metadata.vexpert_id.clone() # [layers, num_gpus, num_vexpert_buffer]
+    vexpert_count= expert_location_metadata.vexpert_count.clone() # [layers, num_gpus]
+    vexpert_id = vexpert_id.view(-1,vexpert_id.shape[1] // 8, 8, vexpert_id.shape[2])
+    vexpert_count = vexpert_count.view(-1, vexpert_count.shape[1] // 8, 8)
+    node_id = rank // 8
+    layers_id_pairs = []
+    for layer_id in range(0,vexpert_id.shape[0] - 3,2):
+        start_layer_id = layer_id + 3
+        id_pairs = []
+        for d in range(8):
+            id_pairs_t = [(-1,-1)] * num_vexpert_buffer
+            vcount1 = vexpert_count[start_layer_id,node_id,d]
+            vcount2 = vexpert_count[start_layer_id+1,node_id,d]
+            for k in range(vcount1):
+                id_pairs_t[k] = (start_layer_id,vexpert_id[start_layer_id,node_id,d,k].item())
+            for k in range(vcount2):
+                id_pairs_t[num_vexpert_buffer - vcount2 + k] = (start_layer_id+1,vexpert_id[start_layer_id+1,node_id,d,k].item())
+            id_pairs.extend(id_pairs_t)
+        layers_id_pairs.append(id_pairs)
+    return layers_id_pairs

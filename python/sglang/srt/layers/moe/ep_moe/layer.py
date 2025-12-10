@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Optional, ParamSpecKwargs, Union
 
+from python.sglang.srt.eplb import expert_location
 import torch
 
 from sglang.srt.distributed.parallel_state import get_moe_expert_parallel_world_size
@@ -33,6 +34,8 @@ from sglang.srt.managers.schedule_batch import global_server_args_dict
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.utils import ceil_div, dispose_tensor, get_bool_env_var, is_hip, is_npu
 
+from sglang.srt.distributed.device_communicators.custom_h2d_async_cpy import get_custom_h2dcpy
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
         AscendDeepEPLLOutput,
@@ -371,12 +374,26 @@ class DeepEPMoE(EPMoE):
         from sglang.srt.distributed.parallel_state import get_tp_group
         from sglang.srt.two_batch_overlap import MaybeTboDeepEPDispatcher
 
+        self.cpu_pinned = global_server_args_dict["enable_cpu_pinned"]
+        self.rank = get_tp_group().rank
+        self.ep_size = get_moe_expert_parallel_world_size()
+        self.num_vexpert_buffer = global_server_args_dict["num_vexpert_buffer"]
+        self.buffer_offset = [i for i in range((self.rank % 8) * self.num_vexpert_buffer, ((self.rank % 8) + 1) * self.num_vexpert_buffer)]
+        self.vexpert_num = self.num_vexpert_buffer // 2
+        self.h2dcpy = get_custom_h2dcpy()
+        self.low_latency_num_experts = []
+        if self.cpu_pinned:
+            num_experts = self.num_experts + self.num_vexpert_buffer * self.ep_size
+            num_local_experts = self.num_local_experts + self.num_vexpert_buffer
+        else:
+            num_experts = self.num_experts
+            num_local_experts = self.num_local_experts
         self.deepep_dispatcher = MaybeTboDeepEPDispatcher(
             group=get_tp_group().device_group,
             router_topk=self.top_k,
             permute_fusion=True,
-            num_experts=self.num_experts,
-            num_local_experts=self.num_local_experts,
+            num_experts=num_experts,
+            num_local_experts=num_local_experts,
             hidden_size=hidden_size,
             params_dtype=params_dtype,
             deepep_mode=self.deepep_mode,
@@ -419,7 +436,90 @@ class DeepEPMoE(EPMoE):
                     else self.w2_weight_scale
                 ),
             )
-
+        if self.cpu_pinned:
+            self.w13_weight_scale_inv1 = torch.ones(self.num_local_experts + self.num_vexpert_buffer, self.w13_weight_scale_inv.shape[1], self.w13_weight_scale_inv.shape[2], dtype = self.w13_weight_scale_inv.dtype, device = self.w13_weight_scale_inv.device)
+            self.w2_weight_scale_inv1 = torch.ones(self.num_local_experts + self.num_vexpert_buffer, self.w2_weight_scale_inv.shape[1], self.w2_weight_scale_inv.shape[2], dtype = self.w2_weight_scale_inv.dtype, device = self.w2_weight_scale_inv.device)
+            self.w13_weight_scale_inv1[:self.w13_weight_scale_inv.shape[0]].copy_(self.w13_weight_scale_inv)
+            self.w2_weight_scale_inv1[:self.w2_weight_scale_inv.shape[0]].copy_(self.w2_weight_scale_inv)
+            self.buffer_offset = self.rank % 8
+            shared_storage = self.h2dcpy.get_storage(self.buffer_offset, self.layer_id)
+            w13_weight_v_shape = (self.num_vexpert_buffer, self.w13_weight.shape[1], self.w13_weight.shape[2])
+            w2_weight_v_shape = (self.num_vexpert_buffer, self.w2_weight.shape[1], self.w2_weight.shape[2])
+            w13_offset = 0
+            w2_offset = self.num_vexpert_buffer * self.w13_weight.shape[1] * self.w13_weight.shape[2]
+            w13_weight_v_fp8 = torch.empty(
+                0, dtype = self.w13_weight.dtype, device = self.w13_weight.device
+            ).set_(shared_storage, storage_offset=w13_offset, size=w13_weight_v_shape)
+            w2_weight_v_fp8 = torch.empty(
+                0, dtype = self.w2_weight.dtype, device = self.w2_weight.device
+            ).set_(shared_storage, storage_offset=w2_offset, size=w2_weight_v_shape)
+            w13_weight_fp8 = (self.w13_weight, w13_weight_v_fp8, self.w13_weight_scale_inv1)
+            w2_weight_fp8 = (self.w2_weight, w2_weight_v_fp8, self.w2_weight_scale_inv1)
+            self.w13_weight_fp8 = w13_weight_fp8
+            self.w2_weight_fp8 = w2_weight_fp8
+    def set_cpu_pinned(self, cpu_pinned: bool):
+        self.cpu_pinned = cpu_pinned
+    def set_scale_from_global(self):
+        if self.cpu_pinned:
+            # expert_ids: [num_local_expert_num]
+            expert_location_metadata = get_global_expert_location_metadata()
+            phy2log = expert_location_metadata.physical_to_logical_plus_virtual_map # [layers, 256 + num_vexpert]
+            vexpert_count = expert_location_metadata.vexpert_count # [layers, num_gpus]
+            layer_id = self.layer_id
+            self.vexpert_num = vexpert_count[layer_id,self.rank]
+            num_physical_experts = self.num_local_experts + self.num_vexpert_buffer
+            expert_ids = phy2log[layer_id, self.rank * num_physical_experts : (self.rank + 1) * num_physical_experts]
+            # expert_ids中-1填充为0
+            expert_ids = expert_ids.masked_fill(expert_ids == -1, 0)
+            self.w13_weight_scale_inv1.copy_(self.global_w13_weight_scale_inv[expert_ids.cuda(),:,:], non_blocking=False)
+            self.w2_weight_scale_inv1.copy_(self.global_w2_weight_scale_inv[expert_ids.cuda(),:,:], non_blocking=False)
+        '''
+        if self.cpu_pinned:
+            # expert_ids: [num_local_expert_num]
+            expert_location_metadata = get_global_expert_location_metadata()
+            phy2log = expert_location_metadata.physical_to_logical_plus_virtual_map # [layers, 256 + num_vexpert]
+            vexpert_count = expert_location_metadata.vexpert_count # [layers, num_gpus]
+            layer_id = self.layer_id
+            num_physical_experts = self.num_local_experts 
+            expert_ids = phy2log[layer_id, self.rank * num_physical_experts : (self.rank + 1) * num_physical_experts]
+            # 判断expert_ids的值中是否有不在0，255的，有则打印
+            # expert_ids: [9]
+            #if torch.any((expert_ids < 0) | (expert_ids > 255)):
+            #    print(f"expert_ids: {expert_ids} layer_id: {layer_id}, rank: {self.rank}")
+            #print(f"global_w2_weight_scale_inv shape: {self.global_w2_weight_scale_inv.shape}") # global_w2_weight_scale_inv shape: torch.Size([256, 56, 16])
+            #print(f"expert_ids shape: {expert_ids.shape}") # expert_ids shape: torch.Size([9])
+            #print(f"expert_ids shape: {expert_ids.shape}")
+            # 根据索引gather张量
+            #self.w13_weight_scale_inv1 = self.global_w13_weight_scale_inv.gather(0, expert_ids.cuda())
+            #self.w2_weight_scale_inv1  = self.global_w2_weight_scale_inv.gather(0, expert_ids.cuda())
+            self.w13_weight_scale_inv1 = self.global_w13_weight_scale_inv[expert_ids.cuda(),:,:]
+            self.w2_weight_scale_inv1  = self.global_w2_weight_scale_inv[expert_ids.cuda(),:,:]
+            self.vexpert_num = vexpert_count[layer_id,self.rank]
+            # buffer_size: vexpert_num_per_buffer * 
+            # self.buffer_offset = [i for i in range((self.rank % 8) * self.num_vexpert_buffer, ((self.rank % 8) + 1) * self.num_vexpert_buffer)] # 每个rank只可见自己的地址
+            # 创建[vexpert_num,*] shape的tensor
+            self.buffer_offset = self.rank % 8
+            # 每个rank只可见自己的地址
+            shared_storage = self.h2dcpy.get_storage(self.buffer_offset, layer_id)
+            w13_weight_v_shape = (self.vexpert_num, self.w13_weight.shape[1], self.w13_weight.shape[2])
+            w2_weight_v_shape = (self.vexpert_num, self.w2_weight.shape[1], self.w2_weight.shape[2])
+            if (layer_id - 3) % 2 == 0:
+                prev_vexpert_num = 0
+            else:
+                prev_vexpert_num = vexpert_count[layer_id-1,self.rank]
+            w13_offset = prev_vexpert_num * self.w13_weight.shape[1] * self.w13_weight.shape[2]
+            w2_offset = self.num_vexpert_buffer * self.w13_weight.shape[1] * self.w13_weight.shape[2] + prev_vexpert_num * self.w2_weight.shape[1] * self.w2_weight.shape[2]
+            w13_weight_v_fp8 = torch.empty(
+                0, dtype = self.w13_weight.dtype, device = self.w13_weight.device
+            ).set_(shared_storage, storage_offset=w13_offset, size=w13_weight_v_shape)
+            w2_weight_v_fp8 = torch.empty(
+                0, dtype = self.w2_weight.dtype, device = self.w2_weight.device
+            ).set_(shared_storage, storage_offset=w2_offset, size=w2_weight_v_shape)
+            w13_weight_fp8 = (self.w13_weight, w13_weight_v_fp8, self.w13_weight_scale_inv1)
+            w2_weight_fp8 = (self.w2_weight, w2_weight_v_fp8, self.w2_weight_scale_inv1)
+            self.w13_weight_fp8 = w13_weight_fp8
+            self.w2_weight_fp8 = w2_weight_fp8
+        '''
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -657,18 +757,30 @@ class DeepEPMoE(EPMoE):
         # GroupGemm-0
         num_groups, m, k = hidden_states_fp8[0].size()
         n = self.w13_weight.size(1)
-        expected_m = min(expected_m, m)
         gateup_output = torch.empty(
             (num_groups, m, n), device=hidden_states_fp8[0].device, dtype=torch.bfloat16
         )
-        deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
-            hidden_states_fp8,
-            self.w13_weight_fp8,
-            gateup_output,
-            masked_m,
-            expected_m,
-            recipe=(1, 128, 128) if deep_gemm_wrapper.DEEPGEMM_BLACKWELL else None,
-        )
+        w13_weight_fp8 = self.w13_weight_fp8
+        w2_weight_fp8 = self.w2_weight_fp8
+        if self.cpu_pinned:
+            deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked_v(
+                hidden_states_fp8,
+                w13_weight_fp8,
+                gateup_output,
+                masked_m,
+                expected_m,
+                recipe=(1, 128, 128) if deep_gemm_wrapper.DEEPGEMM_BLACKWELL else None,
+            )
+        else:
+            expected_m = min(expected_m, m)
+            deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+                hidden_states_fp8,
+                w13_weight_fp8,
+                gateup_output,
+                masked_m,
+                expected_m,
+                recipe=(1, 128, 128) if deep_gemm_wrapper.DEEPGEMM_BLACKWELL else None,
+            )
         dispose_tensor(hidden_states_fp8[0])
 
         # Act
@@ -716,14 +828,24 @@ class DeepEPMoE(EPMoE):
         down_output = torch.empty(
             (num_groups, m, n), device=down_input.device, dtype=torch.bfloat16
         )
-        deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
-            down_input_fp8,
-            self.w2_weight_fp8,
-            down_output,
-            masked_m,
-            expected_m,
-            recipe=(1, 128, 128) if deep_gemm_wrapper.DEEPGEMM_BLACKWELL else None,
-        )
+        if self.cpu_pinned:
+            deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked_v(
+                down_input_fp8,
+                w2_weight_fp8,
+                down_output,
+                masked_m,
+                expected_m,
+                recipe=(1, 128, 128) if deep_gemm_wrapper.DEEPGEMM_BLACKWELL else None,
+            )
+        else:   
+            deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+                down_input_fp8,
+                w2_weight_fp8,
+                down_output,
+                masked_m,
+                expected_m,
+                recipe=(1, 128, 128) if deep_gemm_wrapper.DEEPGEMM_BLACKWELL else None,
+            )
 
         return down_output
 
